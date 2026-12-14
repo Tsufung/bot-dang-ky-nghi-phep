@@ -4,7 +4,7 @@ import html
 import logging
 from datetime import date, timedelta
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType, ParseMode
 from telegram.ext import (
     Application,
@@ -98,7 +98,7 @@ class LeaveTelegramBot:
     def _leader_mentions_line(self) -> str:
         leaders = self.service.list_leaders(self.config.owner_ids, self.config.leader_ids)
         if not leaders:
-            return "📣 <i>Chưa cấu hình Leader duyệt đơn (Chủ bot dùng /setleader).</i>"
+            return "📣 <i>Chưa cấu hình Leader duyệt đơn (liên hệ Admin).</i>"
         tags = []
         for uid, name, uname, _ in leaders:
             if uname:
@@ -136,31 +136,45 @@ class LeaveTelegramBot:
                     InlineKeyboardButton("👑 Báo cáo Leader", callback_data="menu:leader"),
                 ]
             )
-        if self.is_owner(user_id):
-            rows.append(
+        return InlineKeyboardMarkup(rows)
+
+    def _admin_menu_kb(self) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
                 [
                     InlineKeyboardButton("👥 Danh sách User", callback_data="menu:members"),
                     InlineKeyboardButton("🕵️ Log tương tác", callback_data="menu:logs"),
-                ]
-            )
-        return InlineKeyboardMarkup(rows)
+                ],
+                [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
+            ]
+        )
 
     def _welcome_text(self, full_name: str, user_id: int) -> str:
         role = self.get_role(user_id)
-        owner_block = ""
-        if role == "OWNER":
-            owner_block = (
-                "\n\n👑 <b>Lệnh Quản Trị Chủ Bot (Admin/Owner):</b>\n"
-                "  – <code>/setleader ID</code> (hoặc reply): Cấp quyền Leader duyệt đơn\n"
-                "  – <code>/unsetleader ID</code> (hoặc reply): Hạ quyền Leader\n"
-                "  – <code>/allowdm ID</code> (hoặc reply): Cho phép user chat riêng với Bot\n"
-                "  – <code>/blockdm ID</code> (hoặc reply): Chặn user chat riêng với Bot\n"
-                "  – <code>/dsdm</code> : Xem danh sách người được phép chat riêng\n"
-                "  – <code>/dsleader</code> : Xem danh sách Leader được duyệt\n"
-                "  – <code>/xemuser ID</code> (hoặc reply): Xem thông tin chi tiết user\n"
-                "  – <code>/tuongtac</code> : Xem ai vừa tương tác với bot\n"
-                "  – <code>/danhsachnv</code> : Danh sách tất cả user đã tương tác"
+        is_leader_or_higher = self.can_approve(user_id)
+
+        basic_cmds = (
+            "• <b>Lệnh cơ bản:</b>\n"
+            "  – <code>/dangky DD/MM/YYYY [lý do]</code> : Đăng ký nghỉ phép\n"
+            "  – <code>/tracuu DD/MM/YYYY</code> : Tra cứu slot nghỉ\n"
+            "  – <code>/lichcuatoi</code> : Xem lịch nghỉ của tôi\n"
+            "  – <code>/huy DD/MM/YYYY</code> : Hủy đơn nghỉ của tôi\n"
+            "  – <code>/myid</code> : Xem Telegram ID của bạn"
+        )
+
+        leader_block = ""
+        if is_leader_or_higher:
+            leader_block = (
+                "\n\n👔 <b>Lệnh dành cho Leader:</b>\n"
+                "  – <code>/choduyet</code> : Xem & duyệt các đơn đang chờ\n"
+                "  – <code>/baocao</code> : Báo cáo tổng hợp lịch nghỉ\n"
+                "  – <code>/themle DD/MM/YYYY Tên lễ</code> : Thêm ngày lễ\n"
+                "  – <code>/xoale DD/MM/YYYY</code> : Xóa ngày lễ\n"
+                "  – <code>/huyho ID</code> : Hủy hộ đơn nghỉ theo mã đơn\n"
+                "  – <code>/datten ID Tên</code> : Cập nhật tên hiển thị thành viên\n"
+                "  – <code>/dsleader</code> : Xem danh sách Leader duyệt đơn"
             )
+
         return (
             f"Xin chào <b>{html.escape(full_name)}</b> ({_role_label(role)})!\n\n"
             f"📌 <b>Bot Đăng Ký & Duyệt Lịch Nghỉ Phép (Chỉ hoạt động trong Group)</b>\n"
@@ -168,8 +182,39 @@ class LeaveTelegramBot:
             f"• <b>Đăng ký sớm:</b> Tối thiểu <b>{self.config.min_advance_days} ngày</b> trước ngày nghỉ.\n"
             f"• <b>Quy trình:</b> Kỹ thuật đăng ký → ⏳ Chờ duyệt → Leader bấm <b>✅ Duyệt</b> hoặc <b>❌ Từ chối</b>.\n"
             f"• 🔒 Định danh chính chủ theo Telegram ID (<code>{user_id}</code>).\n\n"
-            f"• Lệnh nhanh: <code>/dangky DD/MM/YYYY [lý do]</code> • <code>/tracuu DD/MM/YYYY</code> • <code>/huy DD/MM/YYYY</code> • <code>/dsleader</code> • <code>/myid</code>"
-            f"{owner_block}"
+            f"{basic_cmds}"
+            f"{leader_block}"
+        )
+
+    async def cmd_admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Lệnh ẩn dành riêng cho Admin/Owner trong chat riêng (DM) để không lộ lệnh quản trị."""
+        if not await self._guard_group(update, "/admin"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            return
+        if update.effective_chat and update.effective_chat.type != ChatType.PRIVATE:
+            await update.effective_message.reply_text(
+                "🔒 Vui lòng nhắn riêng (DM) với Bot và dùng <code>/admin</code> để xem bảng quản trị.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        admin_text = (
+            "👑 <b>Bảng Lệnh Quản Trị Chủ Bot (Admin/Owner — Chỉ hiển thị trong DM):</b>\n"
+            "  – <code>/setleader ID</code> (hoặc reply): Cấp quyền Leader duyệt đơn\n"
+            "  – <code>/unsetleader ID</code> (hoặc reply): Hạ quyền Leader\n"
+            "  – <code>/allowdm ID</code> (hoặc reply): Cho phép user chat riêng với Bot\n"
+            "  – <code>/blockdm ID</code> (hoặc reply): Chặn user chat riêng với Bot\n"
+            "  – <code>/dsdm</code> : Xem danh sách người được phép chat riêng\n"
+            "  – <code>/dsleader</code> : Xem danh sách Leader được duyệt\n"
+            "  – <code>/xemuser ID</code> (hoặc reply): Xem thông tin chi tiết user\n"
+            "  – <code>/tuongtac</code> : Xem ai vừa tương tác với bot\n"
+            "  – <code>/danhsachnv</code> : Danh sách tất cả user đã tương tác"
+        )
+        await update.effective_message.reply_text(
+            admin_text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._admin_menu_kb(),
         )
 
     # ==================== GROUP-ONLY GUARD & INTERACTION LOGGING ====================
@@ -1071,9 +1116,23 @@ class LeaveTelegramBot:
             )
             await self._reply_or_edit(update, res.message, kb, True)
 
+    async def _post_init(self, app: Application) -> None:
+        # Chỉ đăng ký các lệnh cơ bản trên menu "/" của Telegram, ẩn hoàn toàn lệnh Admin
+        await app.bot.set_my_commands(
+            [
+                BotCommand("start", "Mở menu chính"),
+                BotCommand("dangky", "Đăng ký nghỉ phép"),
+                BotCommand("tracuu", "Tra cứu slot nghỉ"),
+                BotCommand("lichcuatoi", "Xem lịch nghỉ của tôi"),
+                BotCommand("huy", "Hủy đơn nghỉ của tôi"),
+                BotCommand("myid", "Xem Telegram ID của bạn"),
+            ]
+        )
+
     def build_app(self) -> Application:
-        app = Application.builder().token(self.config.bot_token).build()
+        app = Application.builder().token(self.config.bot_token).post_init(self._post_init).build()
         app.add_handler(CommandHandler(["start", "menu", "help"], self.cmd_start))
+        app.add_handler(CommandHandler("admin", self.cmd_admin))
         app.add_handler(CommandHandler("myid", self.cmd_myid))
         app.add_handler(CommandHandler("claimadmin", self.cmd_claim_admin))
         app.add_handler(CommandHandler("allowdm", self.cmd_allow_dm))
