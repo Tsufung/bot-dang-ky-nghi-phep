@@ -1,0 +1,12 @@
+# CHANGELOG — BotDangKyNghiPhep
+
+## [1.1.0] - 2026-12-14
+### Added
+- Bổ sung điều kiện đăng ký sớm tối thiểu **3 ngày** (`MIN_ADVANCE_DAYS=3`): chặn đăng ký trong ngày, cách 1 ngày hoặc 2 ngày; tự động lọc danh sách ngày hợp lệ trong menu chọn nhanh và bổ sung Unit Test kiểm chứng.
+
+## [1.0.0] - 2026-12-14
+### Added
+- Khởi tạo dự án độc lập `BotDangKyNghiPhep` (Python + `python-telegram-bot` v21 + SQLite).
+- Luật kiểm tra tối đa 2 suất nghỉ/ngày cho **Thứ 2**, **Thứ 6** và **Ngày lễ** (cố định + tùy chỉnh bởi Leader) với transaction `BEGIN IMMEDIATE` chống trùng slot.
+- Giao diện Inline Keyboard cho kỹ thuật đăng ký nhanh, tra cứu slot (`🟢 0/2`, `🟡 1/2`, `🔴 ĐỦ 2/2`), xem lịch cá nhân, hủy đơn và báo cáo 30 ngày cho Leader.
+- Bộ Unit Test đầy đủ (`tests/test_leave_service.py`) và `Dockerfile` sẵn sàng deploy Cloud Server.

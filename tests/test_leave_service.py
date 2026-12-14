@@ -1,0 +1,107 @@
+from __future__ import annotations
+
+import os
+import tempfile
+import unittest
+from datetime import date
+
+from src.holidays_vn import parse_user_date
+from src.leave_service import LeaveService
+
+
+class TestLeaveService(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self._tmp.name, "test_leave.db")
+        self.svc = LeaveService(db_path=self.db_path, max_slots_restricted=2)
+        self.ref_today = date(2026, 12, 14)  # Monday
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_friday_allows_max_two_slots(self) -> None:
+        fri = date(2026, 12, 18)  # Friday
+        r1 = self.svc.register_leave(fri, 101, "Kỹ thuật A", reason="Về quê", today_override=self.ref_today)
+        r2 = self.svc.register_leave(fri, 102, "Kỹ thuật B", reason="Việc gia đình", today_override=self.ref_today)
+        r3 = self.svc.register_leave(fri, 103, "Kỹ thuật C", today_override=self.ref_today)
+
+        self.assertTrue(r1.ok)
+        self.assertTrue(r2.ok)
+        self.assertFalse(r3.ok)
+        self.assertIn("ĐÃ ĐỦ SUẤT NGHỈ (2/2)", r3.message)
+        self.assertIn("Kỹ thuật A", r3.message)
+        self.assertIn("Kỹ thuật B", r3.message)
+
+    def test_monday_allows_max_two_slots_and_cancel_frees_slot(self) -> None:
+        mon = date(2026, 12, 21)  # Monday
+        self.assertTrue(self.svc.register_leave(mon, 201, "An", today_override=self.ref_today).ok)
+        self.assertTrue(self.svc.register_leave(mon, 202, "Bình", today_override=self.ref_today).ok)
+        self.assertFalse(self.svc.register_leave(mon, 203, "Cường", today_override=self.ref_today).ok)
+
+        # An cancels -> slot frees up for Cường!
+        cancel = self.svc.cancel_leave_by_user(mon, 201, today_override=self.ref_today)
+        self.assertTrue(cancel.ok)
+        r3 = self.svc.register_leave(mon, 203, "Cường", today_override=self.ref_today)
+        self.assertTrue(r3.ok)
+        st = self.svc.get_day_status(mon)
+        self.assertEqual(st.used_slots, 2)
+        self.assertTrue(st.is_full)
+
+    def test_fixed_and_custom_holidays_enforce_max_two_slots(self) -> None:
+        # 02/09/2027 is Thursday (not Mon/Fri) but is National Day holiday!
+        nat_day = date(2027, 9, 2)
+        self.assertTrue(self.svc.register_leave(nat_day, 1, "Minh", today_override=self.ref_today).ok)
+        self.assertTrue(self.svc.register_leave(nat_day, 2, "Nam", today_override=self.ref_today).ok)
+        r3 = self.svc.register_leave(nat_day, 3, "Lan", today_override=self.ref_today)
+        self.assertFalse(r3.ok)
+        self.assertIn("Ngày lễ", r3.message)
+
+        # Custom holiday added by Leader on a Wednesday (2027-01-27)
+        wed_tet = date(2027, 1, 27)
+        self.assertFalse(self.svc.get_day_status(wed_tet).is_restricted)
+        self.svc.add_custom_holiday(wed_tet, "Nghỉ Tết Âm Lịch", added_by=999)
+        self.assertTrue(self.svc.get_day_status(wed_tet).is_restricted)
+        self.assertTrue(self.svc.register_leave(wed_tet, 1, "Minh", today_override=self.ref_today).ok)
+        self.assertTrue(self.svc.register_leave(wed_tet, 2, "Nam", today_override=self.ref_today).ok)
+        self.assertFalse(self.svc.register_leave(wed_tet, 3, "Lan", today_override=self.ref_today).ok)
+
+    def test_regular_midweek_day_has_no_two_slot_cap(self) -> None:
+        thu = date(2026, 12, 17)  # Thursday (+3 days ahead), non-holiday
+        for uid in (1, 2, 3, 4):
+            res = self.svc.register_leave(thu, uid, f"KT {uid}", today_override=self.ref_today)
+            self.assertTrue(res.ok)
+        st = self.svc.get_day_status(thu)
+        self.assertFalse(st.is_restricted)
+        self.assertEqual(st.used_slots, 4)
+
+    def test_min_three_days_advance_registration_enforced(self) -> None:
+        # ref_today = 2026-12-14 -> +0 (14/12), +1 (15/12), +2 (16/12) MUST be rejected!
+        for offset in (0, 1, 2):
+            too_close = date(2026, 12, 14 + offset)
+            res = self.svc.register_leave(too_close, 601, "Huy", today_override=self.ref_today)
+            self.assertFalse(res.ok, f"Offset +{offset} days should be rejected")
+            self.assertIn("ít nhất <b>3 ngày</b>", res.message)
+
+        # +3 days (17/12) MUST be accepted!
+        ok_day = date(2026, 12, 17)
+        res_ok = self.svc.register_leave(ok_day, 601, "Huy", today_override=self.ref_today)
+        self.assertTrue(res_ok.ok)
+
+    def test_duplicate_and_past_date_rejected(self) -> None:
+        fri = date(2026, 12, 18)
+        self.assertTrue(self.svc.register_leave(fri, 501, "Tùng", today_override=self.ref_today).ok)
+        dup = self.svc.register_leave(fri, 501, "Tùng", today_override=self.ref_today)
+        self.assertFalse(dup.ok)
+
+        past = date(2026, 12, 10)
+        past_res = self.svc.register_leave(past, 501, "Tùng", today_override=self.ref_today)
+        self.assertFalse(past_res.ok)
+
+    def test_date_parser(self) -> None:
+        self.assertEqual(parse_user_date("25/12/2026"), date(2026, 12, 25))
+        self.assertEqual(parse_user_date("2026-12-25"), date(2026, 12, 25))
+        self.assertIsNone(parse_user_date("32/13/2026"))
+
+
+if __name__ == "__main__":
+    unittest.main()
