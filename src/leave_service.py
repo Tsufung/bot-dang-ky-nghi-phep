@@ -16,6 +16,15 @@ from .holidays_vn import (
 )
 
 VALID_ROLES = ("OWNER", "LEADER", "MEMBER")
+LEAVE_TYPE_LABELS: dict[str, str] = {
+    "FULL": "Cả ngày (1 ngày)",
+    "HALF_AM": "Nửa ngày (Buổi sáng)",
+    "HALF_PM": "Nửa ngày (Buổi chiều)",
+}
+
+
+def format_leave_type(leave_type: str) -> str:
+    return LEAVE_TYPE_LABELS.get(leave_type, "Cả ngày (1 ngày)")
 
 
 @dataclass(frozen=True)
@@ -63,6 +72,8 @@ class LeaveRecord:
     username: str
     full_name: str
     reason: str
+    leave_type: str  # 'FULL' | 'HALF_AM' | 'HALF_PM'
+    batch_id: str
     status: str  # 'PENDING' | 'APPROVED' | 'REJECTED'
     reviewed_by: int | None
     reviewed_by_name: str
@@ -100,6 +111,8 @@ class ActionResult:
     status: DaySlotStatus | None = None
     record_id: int | None = None
     record: LeaveRecord | None = None
+    batch_id: str | None = None
+    records: list[LeaveRecord] | None = None
 
 
 class LeaveService:
@@ -160,6 +173,8 @@ class LeaveService:
                 )
                 """
             )
+            self._ensure_column(conn, "leave_requests", "leave_type", "TEXT NOT NULL DEFAULT 'FULL'")
+            self._ensure_column(conn, "leave_requests", "batch_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "leave_requests", "status", "TEXT NOT NULL DEFAULT 'PENDING'")
             self._ensure_column(conn, "leave_requests", "reviewed_by", "INTEGER")
             self._ensure_column(conn, "leave_requests", "reviewed_by_name", "TEXT NOT NULL DEFAULT ''")
@@ -514,6 +529,8 @@ class LeaveService:
             username=str(row["username"] or ""),
             full_name=str(row["full_name"]),
             reason=str(row["reason"] or ""),
+            leave_type=str(row["leave_type"] or "FULL"),
+            batch_id=str(row["batch_id"] or ""),
             status=str(row["status"] or "PENDING"),
             reviewed_by=int(row["reviewed_by"]) if row["reviewed_by"] is not None else None,
             reviewed_by_name=str(row["reviewed_by_name"] or ""),
@@ -521,12 +538,17 @@ class LeaveService:
             created_at=str(row["created_at"]),
         )
 
+    def _select_leave_cols(self) -> str:
+        return (
+            "id, leave_date, user_id, username, full_name, reason, "
+            "leave_type, batch_id, status, reviewed_by, reviewed_by_name, reviewed_at, created_at"
+        )
+
     def _fetch_day_status(self, conn: sqlite3.Connection, d: date) -> DaySlotStatus:
         is_restricted, label, max_slots = self.classify_date(d, conn=conn)
         rows = conn.execute(
-            """
-            SELECT id, leave_date, user_id, username, full_name, reason,
-                   status, reviewed_by, reviewed_by_name, reviewed_at, created_at
+            f"""
+            SELECT {self._select_leave_cols()}
             FROM leave_requests
             WHERE leave_date = ? AND status IN ('PENDING', 'APPROVED')
             ORDER BY id ASC
@@ -554,16 +576,42 @@ class LeaveService:
         full_name: str,
         username: str = "",
         reason: str = "",
+        leave_type: str = "FULL",
+        today_override: date | None = None,
+    ) -> ActionResult:
+        return self.register_leave_range(
+            start_date=d,
+            num_days=1,
+            user_id=user_id,
+            full_name=full_name,
+            username=username,
+            reason=reason,
+            leave_type=leave_type,
+            today_override=today_override,
+        )
+
+    def register_leave_range(
+        self,
+        start_date: date,
+        num_days: int,
+        user_id: int,
+        full_name: str,
+        username: str = "",
+        reason: str = "",
+        leave_type: str = "FULL",
         today_override: date | None = None,
     ) -> ActionResult:
         ref_today = today_override or self.today()
-        if d < ref_today:
+        if num_days < 1 or num_days > 14:
+            return ActionResult(ok=False, message="⚠️ Số ngày nghỉ hợp lệ từ 1 đến 14 ngày.")
+
+        if start_date < ref_today:
             return ActionResult(
                 ok=False,
-                message=f"❌ Không thể đăng ký ngày trong quá khứ ({format_date_vi(d)}).",
+                message=f"❌ Không thể đăng ký ngày trong quá khứ ({format_date_vi(start_date)}).",
             )
 
-        days_ahead = (d - ref_today).days
+        days_ahead = (start_date - ref_today).days
         if days_ahead < self.min_advance_days:
             earliest = ref_today + timedelta(days=self.min_advance_days)
             return ActionResult(
@@ -572,89 +620,109 @@ class LeaveService:
                     f"⏳ <b>CHƯA ĐỦ THỜI GIAN ĐĂNG KÝ SỚM!</b>\n"
                     f"• Quy định: Phải đăng ký trước ít nhất <b>{self.min_advance_days} ngày</b> "
                     f"(cách 1–2 ngày hoặc đăng ký trong ngày không được phép).\n"
-                    f"• Ngày bạn chọn: <b>{format_date_with_weekday(d)}</b> (chỉ còn {days_ahead} ngày).\n"
+                    f"• Ngày bạn chọn: <b>{format_date_with_weekday(start_date)}</b> (chỉ còn {days_ahead} ngày).\n"
                     f"• Ngày sớm nhất có thể đăng ký hôm nay: <b>{format_date_with_weekday(earliest)}</b>."
                 ),
             )
 
+        clean_type = leave_type if (num_days == 1 and leave_type in LEAVE_TYPE_LABELS) else "FULL"
         clean_name = (full_name or "").strip() or f"User {user_id}"
         clean_reason = (reason or "").strip()[:160]
+        target_dates = [start_date + timedelta(days=i) for i in range(num_days)]
 
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 member = self._upsert_member(conn, user_id, clean_name, username)
                 verified_name = member.display_name
-                status = self._fetch_day_status(conn, d)
 
-                if any(rec.user_id == user_id for rec in status.booked):
-                    conn.execute("ROLLBACK")
-                    return ActionResult(
-                        ok=False,
-                        message=f"ℹ️ Tài khoản <b>{verified_name}</b> (ID: <code>{user_id}</code>) đã có đơn nghỉ ngày <b>{format_date_with_weekday(d)}</b> (đang chờ duyệt hoặc đã duyệt).",
-                        status=status,
+                # Validate ALL days in range atomically before inserting!
+                for d in target_dates:
+                    st = self._fetch_day_status(conn, d)
+                    if any(rec.user_id == user_id for rec in st.booked):
+                        conn.execute("ROLLBACK")
+                        return ActionResult(
+                            ok=False,
+                            message=(
+                                f"ℹ️ Tài khoản <b>{verified_name}</b> (ID: <code>{user_id}</code>) "
+                                f"đã có đơn nghỉ ngày <b>{format_date_with_weekday(d)}</b> rồi."
+                            ),
+                            status=st,
+                        )
+                    if st.is_full:
+                        conn.execute("ROLLBACK")
+                        holders = ", ".join(f"{rec.full_name} (ID: {rec.user_id})" for rec in st.booked)
+                        return ActionResult(
+                            ok=False,
+                            message=(
+                                f"🚫 <b>ĐÃ ĐỦ SUẤT NGHỈ ({st.used_slots}/{st.max_slots})!</b>\n"
+                                f"📅 Ngày bị vướng: <b>{format_date_with_weekday(d)}</b> — {st.restriction_label}\n"
+                                f"👥 Đang giữ suất: {holders}\n\n"
+                                f"Vui lòng chọn ngày khác hoặc trao đổi với Leader."
+                            ),
+                            status=st,
+                        )
+
+                now = self.now_iso()
+                batch_id = f"B{user_id}_{start_date.strftime('%Y%m%d')}_{num_days}" if num_days > 1 else ""
+                inserted: list[LeaveRecord] = []
+                for d in target_dates:
+                    conn.execute(
+                        "DELETE FROM leave_requests WHERE leave_date = ? AND user_id = ? AND status = 'REJECTED'",
+                        (d.isoformat(), user_id),
                     )
-
-                if status.is_full:
-                    conn.execute("ROLLBACK")
-                    holders = ", ".join(f"{rec.full_name} (ID: {rec.user_id})" for rec in status.booked)
-                    return ActionResult(
-                        ok=False,
-                        message=(
-                            f"🚫 <b>ĐÃ ĐỦ SUẤT NGHỈ ({status.used_slots}/{status.max_slots})!</b>\n"
-                            f"📅 Ngày: <b>{format_date_with_weekday(d)}</b> — {status.restriction_label}\n"
-                            f"👥 Đang giữ suất: {holders}\n\n"
-                            f"Vui lòng chọn ngày khác hoặc trao đổi với Leader."
-                        ),
-                        status=status,
+                    cur = conn.execute(
+                        """
+                        INSERT INTO leave_requests(
+                            leave_date, user_id, username, full_name, reason, leave_type, batch_id, status, created_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)
+                        """,
+                        (d.isoformat(), user_id, username or "", verified_name, clean_reason, clean_type, batch_id, now),
                     )
+                    rid = int(cur.lastrowid)
+                    rec_row = conn.execute(
+                        f"SELECT {self._select_leave_cols()} FROM leave_requests WHERE id = ?",
+                        (rid,),
+                    ).fetchone()
+                    inserted.append(self._row_to_record(rec_row))
 
-                # Remove any old REJECTED attempt for the same user+date before inserting fresh PENDING request
-                conn.execute(
-                    "DELETE FROM leave_requests WHERE leave_date = ? AND user_id = ? AND status = 'REJECTED'",
-                    (d.isoformat(), user_id),
-                )
-
-                cur = conn.execute(
-                    """
-                    INSERT INTO leave_requests(
-                        leave_date, user_id, username, full_name, reason, status, created_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, 'PENDING', ?)
-                    """,
-                    (d.isoformat(), user_id, username or "", verified_name, clean_reason, self.now_iso()),
-                )
-                record_id = int(cur.lastrowid)
-                rec_row = conn.execute(
-                    """
-                    SELECT id, leave_date, user_id, username, full_name, reason,
-                           status, reviewed_by, reviewed_by_name, reviewed_at, created_at
-                    FROM leave_requests WHERE id = ?
-                    """,
-                    (record_id,),
-                ).fetchone()
-                rec = self._row_to_record(rec_row)
-                updated_status = self._fetch_day_status(conn, d)
+                first_status = self._fetch_day_status(conn, start_date)
                 conn.execute("COMMIT")
 
-                slot_info = (
-                    f"{updated_status.used_slots}/{updated_status.max_slots} suất"
-                    if updated_status.max_slots is not None
-                    else f"{updated_status.used_slots} người (ngày thường)"
-                )
-                reason_line = f"\n📝 Lý do: {clean_reason}" if clean_reason else ""
-                return ActionResult(
-                    ok=True,
-                    message=(
-                        f"⏳ <b>ĐÃ GỬI ĐƠN NGHỈ #{record_id} — CHỜ LEADER DUYỆT</b>\n"
-                        f"📅 Ngày: <b>{format_date_with_weekday(d)}</b>\n"
-                        f"🏷️ Loại ngày: {updated_status.restriction_label}\n"
+                first_rec = inserted[0]
+                reason_line = f"\n📝 Lý do: <i>{clean_reason}</i>" if clean_reason else ""
+                if num_days == 1:
+                    slot_info = (
+                        f"{first_status.used_slots}/{first_status.max_slots} suất"
+                        if first_status.max_slots is not None
+                        else f"{first_status.used_slots} người (ngày thường)"
+                    )
+                    msg = (
+                        f"⏳ <b>ĐÃ GỬI ĐƠN NGHỈ #{first_rec.id} — CHỜ LEADER DUYỆT</b>\n"
+                        f"📅 Ngày: <b>{format_date_with_weekday(start_date)}</b>\n"
+                        f"⏰ Hình thức: <b>{format_leave_type(clean_type)}</b>\n"
+                        f"🏷️ Loại ngày: {first_status.restriction_label}\n"
                         f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}\n"
                         f"📊 Trạng thái slot: <b>{slot_info}</b>"
-                    ),
-                    status=updated_status,
-                    record_id=record_id,
-                    record=rec,
+                    )
+                else:
+                    end_date = target_dates[-1]
+                    ids_str = ", ".join(f"#{r.id}" for r in inserted)
+                    msg = (
+                        f"⏳ <b>ĐÃ GỬI ĐƠN NGHỈ NHIỀU NGÀY ({num_days} ngày) — CHỜ LEADER DUYỆT</b>\n"
+                        f"📆 Từ <b>{format_date_with_weekday(start_date)}</b> đến <b>{format_date_with_weekday(end_date)}</b>\n"
+                        f"⏰ Hình thức: <b>Nghỉ {num_days} ngày liên tiếp</b> ({ids_str})\n"
+                        f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}"
+                    )
+                return ActionResult(
+                    ok=True,
+                    message=msg,
+                    status=first_status,
+                    record_id=first_rec.id,
+                    record=first_rec,
+                    batch_id=batch_id or None,
+                    records=inserted,
                 )
             except Exception:
                 conn.execute("ROLLBACK")
@@ -668,11 +736,7 @@ class LeaveService:
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
-                    """
-                    SELECT id, leave_date, user_id, username, full_name, reason,
-                           status, reviewed_by, reviewed_by_name, reviewed_at, created_at
-                    FROM leave_requests WHERE id = ?
-                    """,
+                    f"SELECT {self._select_leave_cols()} FROM leave_requests WHERE id = ?",
                     (record_id,),
                 ).fetchone()
                 if not row:
@@ -689,43 +753,73 @@ class LeaveService:
                     )
 
                 now = self.now_iso()
-                conn.execute(
-                    """
-                    UPDATE leave_requests
-                    SET status = ?, reviewed_by = ?, reviewed_by_name = ?, reviewed_at = ?
-                    WHERE id = ?
-                    """,
-                    (new_status, reviewer_id, reviewer_name, now, record_id),
-                )
-                updated_row = conn.execute(
-                    """
-                    SELECT id, leave_date, user_id, username, full_name, reason,
-                           status, reviewed_by, reviewed_by_name, reviewed_at, created_at
-                    FROM leave_requests WHERE id = ?
-                    """,
-                    (record_id,),
-                ).fetchone()
-                updated_rec = self._row_to_record(updated_row)
+                # If part of a multi-day batch, approve/reject the entire batch atomically!
+                if rec.batch_id:
+                    conn.execute(
+                        """
+                        UPDATE leave_requests
+                        SET status = ?, reviewed_by = ?, reviewed_by_name = ?, reviewed_at = ?
+                        WHERE batch_id = ? AND status = 'PENDING'
+                        """,
+                        (new_status, reviewer_id, reviewer_name, now, rec.batch_id),
+                    )
+                    batch_rows = conn.execute(
+                        f"SELECT {self._select_leave_cols()} FROM leave_requests WHERE batch_id = ? ORDER BY leave_date ASC",
+                        (rec.batch_id,),
+                    ).fetchall()
+                    updated_recs = [self._row_to_record(r) for r in batch_rows]
+                else:
+                    conn.execute(
+                        """
+                        UPDATE leave_requests
+                        SET status = ?, reviewed_by = ?, reviewed_by_name = ?, reviewed_at = ?
+                        WHERE id = ?
+                        """,
+                        (new_status, reviewer_id, reviewer_name, now, record_id),
+                    )
+                    updated_row = conn.execute(
+                        f"SELECT {self._select_leave_cols()} FROM leave_requests WHERE id = ?",
+                        (record_id,),
+                    ).fetchone()
+                    updated_recs = [self._row_to_record(updated_row)]
+
+                updated_rec = updated_recs[0]
                 day_st = self._fetch_day_status(conn, updated_rec.leave_date)
                 conn.execute("COMMIT")
+
+                if len(updated_recs) > 1:
+                    date_summary = (
+                        f"Từ <b>{format_date_with_weekday(updated_recs[0].leave_date)}</b> "
+                        f"đến <b>{format_date_with_weekday(updated_recs[-1].leave_date)}</b> ({len(updated_recs)} ngày)"
+                    )
+                else:
+                    date_summary = (
+                        f"<b>{format_date_with_weekday(updated_rec.leave_date)}</b> "
+                        f"({format_leave_type(updated_rec.leave_type)})"
+                    )
 
                 if approve:
                     msg = (
                         f"✅ <b>ĐƠN NGHỈ #{record_id} ĐÃ ĐƯỢC DUYỆT!</b>\n"
-                        f"📅 Ngày: <b>{format_date_with_weekday(updated_rec.leave_date)}</b>\n"
+                        f"📅 Thời gian: {date_summary}\n"
                         f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b> (🆔 <code>{updated_rec.user_id}</code>)\n"
                         f"👑 Người duyệt: <b>{reviewer_name}</b> (🆔 <code>{reviewer_id}</code>)"
                     )
                 else:
                     msg = (
                         f"❌ <b>ĐƠN NGHỈ #{record_id} ĐÃ BỊ TỪ CHỐI</b>\n"
-                        f"📅 Ngày: <b>{format_date_with_weekday(updated_rec.leave_date)}</b>\n"
+                        f"📅 Thời gian: {date_summary}\n"
                         f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b> (🆔 <code>{updated_rec.user_id}</code>)\n"
                         f"👑 Người xử lý: <b>{reviewer_name}</b> (🆔 <code>{reviewer_id}</code>)\n"
-                        f"🔓 Suất nghỉ của ngày này đã được mở lại cho team."
+                        f"🔓 Suất nghỉ đã được mở lại cho team."
                     )
                 return ActionResult(
-                    ok=True, message=msg, status=day_st, record_id=record_id, record=updated_rec
+                    ok=True,
+                    message=msg,
+                    status=day_st,
+                    record_id=record_id,
+                    record=updated_rec,
+                    records=updated_recs,
                 )
             except Exception:
                 conn.execute("ROLLBACK")
@@ -760,11 +854,7 @@ class LeaveService:
     def cancel_leave_by_id(self, record_id: int) -> ActionResult:
         with self._connect() as conn:
             row = conn.execute(
-                """
-                SELECT id, leave_date, user_id, username, full_name, reason,
-                       status, reviewed_by, reviewed_by_name, reviewed_at, created_at
-                FROM leave_requests WHERE id = ?
-                """,
+                f"SELECT {self._select_leave_cols()} FROM leave_requests WHERE id = ?",
                 (record_id,),
             ).fetchone()
             if not row:
@@ -781,9 +871,8 @@ class LeaveService:
         start = (from_date or self.today()).isoformat()
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT id, leave_date, user_id, username, full_name, reason,
-                       status, reviewed_by, reviewed_by_name, reviewed_at, created_at
+                f"""
+                SELECT {self._select_leave_cols()}
                 FROM leave_requests
                 WHERE status = 'PENDING' AND leave_date >= ?
                 ORDER BY leave_date ASC, id ASC
@@ -798,9 +887,8 @@ class LeaveService:
         start = (from_date or self.today()).isoformat()
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT id, leave_date, user_id, username, full_name, reason,
-                       status, reviewed_by, reviewed_by_name, reviewed_at, created_at
+                f"""
+                SELECT {self._select_leave_cols()}
                 FROM leave_requests
                 WHERE user_id = ? AND leave_date >= ? AND status IN ('PENDING', 'APPROVED')
                 ORDER BY leave_date ASC
@@ -828,9 +916,8 @@ class LeaveService:
     def get_leaves_in_range(self, start_date: date, end_date: date) -> list[LeaveRecord]:
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT id, leave_date, user_id, username, full_name, reason,
-                       status, reviewed_by, reviewed_by_name, reviewed_at, created_at
+                f"""
+                SELECT {self._select_leave_cols()}
                 FROM leave_requests
                 WHERE leave_date >= ? AND leave_date <= ? AND status IN ('PENDING', 'APPROVED')
                 ORDER BY leave_date ASC, id ASC

@@ -141,6 +141,36 @@ class TestLeaveService(unittest.TestCase):
         self.assertEqual(len(logs), 2)
         self.assertEqual(logs[0].chat_type, "private")
 
+    def test_half_day_and_multi_day_batch_approval(self) -> None:
+        # 1. Half-day registration (AM)
+        fri = date(2026, 12, 18)
+        r_am = self.svc.register_leave(
+            fri, 801, "Kỹ thuật Sáng", reason="Khám bệnh", leave_type="HALF_AM", today_override=self.ref_today
+        )
+        self.assertTrue(r_am.ok)
+        self.assertEqual(r_am.record.leave_type, "HALF_AM")
+        self.assertIn("Nửa ngày (Buổi sáng)", r_am.message)
+
+        # 2. Multi-day registration (Fri 18/12 -> Mon 21/12 = 4 days)
+        r_multi = self.svc.register_leave_range(
+            fri, 4, 802, "Kỹ thuật Phép", reason="Về quê", today_override=self.ref_today
+        )
+        self.assertTrue(r_multi.ok)
+        self.assertEqual(len(r_multi.records), 4)
+        # Now Fri 18/12 has 2/2 slots -> another multi-day overlapping Fri MUST fail atomically!
+        r_blocked = self.svc.register_leave_range(
+            date(2026, 12, 17), 3, 803, "Kỹ thuật Khác", today_override=self.ref_today
+        )
+        self.assertFalse(r_blocked.ok)
+        # Ensure Thu 17/12 was NOT partially inserted on rollback
+        self.assertEqual(self.svc.get_day_status(date(2026, 12, 17)).used_slots, 0)
+
+        # Leader rejects multi-day batch in 1 click -> ALL 4 days freed!
+        rej = self.svc.review_leave(r_multi.record_id, approve=False, reviewer_id=900, reviewer_name="Leader")
+        self.assertTrue(rej.ok)
+        self.assertEqual(len(rej.records), 4)
+        self.assertEqual(self.svc.get_day_status(fri).used_slots, 1)
+
     def test_duplicate_and_past_date_rejected(self) -> None:
         fri = date(2026, 12, 18)
         self.assertTrue(self.svc.register_leave(fri, 501, "Tùng", today_override=self.ref_today).ok)

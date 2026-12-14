@@ -1,5 +1,10 @@
 # CHANGELOG — BotDangKyNghiPhep
 
+## [1.4.0] - 2026-12-14
+### Added
+- Hỗ trợ đăng ký **Nửa ngày (Sáng/Chiều)**, **1 ngày (Cả ngày)** và **Nhiều ngày liên tiếp (2–5 ngày hoặc nhập `DD/MM/YYYY-DD/MM/YYYY`)**.
+- Luồng hội thoại 3 bước trực quan khi đăng ký: **Hỏi hình thức nghỉ** → **Chọn ngày** → **Chọn lý do** → **Gửi thẻ duyệt Leader** (duyệt/từ chối nguyên đợt nhiều ngày chỉ bằng 1 nút).
+
 ## [1.3.0] - 2026-12-14
 ### Added
 - **Chế độ chỉ hoạt động trong Group (Group-Only):** Chặn toàn bộ tương tác chat riêng (`private`).
