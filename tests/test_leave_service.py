@@ -171,6 +171,24 @@ class TestLeaveService(unittest.TestCase):
         self.assertEqual(len(rej.records), 4)
         self.assertEqual(self.svc.get_day_status(fri).used_slots, 1)
 
+    def test_claim_admin_and_dm_permissions(self) -> None:
+        # First admin claims owner -> gets OWNER + automatic DM access!
+        c1 = self.svc.claim_initial_owner(901, "Admin Tú", "admintu", set())
+        self.assertTrue(c1.ok)
+        self.assertEqual(self.svc.get_effective_role(901, set(), set()), "OWNER")
+        self.assertTrue(self.svc.can_use_dm(901, set(), set()))
+
+        # Second person trying /claimadmin MUST be rejected!
+        c2 = self.svc.claim_initial_owner(902, "Kẻ Lạ", "stranger", set())
+        self.assertFalse(c2.ok)
+
+        # Regular member cannot DM by default, until Admin grants /allowdm -> then /blockdm revokes it!
+        self.assertFalse(self.svc.can_use_dm(902, set(), set()))
+        self.assertTrue(self.svc.set_member_dm_permission(902, True, "Member A").ok)
+        self.assertTrue(self.svc.can_use_dm(902, set(), set()))
+        self.assertTrue(self.svc.set_member_dm_permission(902, False, "Member A").ok)
+        self.assertFalse(self.svc.can_use_dm(902, set(), set()))
+
     def test_duplicate_and_past_date_rejected(self) -> None:
         fri = date(2026, 12, 18)
         self.assertTrue(self.svc.register_leave(fri, 501, "Tùng", today_override=self.ref_today).ok)

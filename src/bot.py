@@ -150,9 +150,12 @@ class LeaveTelegramBot:
         owner_block = ""
         if role == "OWNER":
             owner_block = (
-                "\n\n👑 <b>Lệnh Quản Trị Chủ Bot (Owner):</b>\n"
-                "  – <code>/setleader ID</code> (hoặc reply tin nhắn): Cấp quyền Leader duyệt đơn\n"
+                "\n\n👑 <b>Lệnh Quản Trị Chủ Bot (Admin/Owner):</b>\n"
+                "  – <code>/setleader ID</code> (hoặc reply): Cấp quyền Leader duyệt đơn\n"
                 "  – <code>/unsetleader ID</code> (hoặc reply): Hạ quyền Leader\n"
+                "  – <code>/allowdm ID</code> (hoặc reply): Cho phép user chat riêng với Bot\n"
+                "  – <code>/blockdm ID</code> (hoặc reply): Chặn user chat riêng với Bot\n"
+                "  – <code>/dsdm</code> : Xem danh sách người được phép chat riêng\n"
                 "  – <code>/dsleader</code> : Xem danh sách Leader được duyệt\n"
                 "  – <code>/xemuser ID</code> (hoặc reply): Xem thông tin chi tiết user\n"
                 "  – <code>/tuongtac</code> : Xem ai vừa tương tác với bot\n"
@@ -180,12 +183,15 @@ class LeaveTelegramBot:
         self.service.log_interaction(uid, full_name, username, chat.id, str(chat.type), action_label)
 
         if chat.type == ChatType.PRIVATE:
+            # Admin (OWNER) and users explicitly granted via /allowdm are allowed to chat privately!
+            if self.service.can_use_dm(uid, self.config.owner_ids, self.config.leader_ids):
+                return True
             msg = (
                 "🚫 <b>Bot chỉ hoạt động trong Group kỹ thuật, không hỗ trợ chat riêng!</b>\n"
-                "Vui lòng vào Group để đăng ký nghỉ phép hoặc tra cứu."
+                "Vui lòng vào Group để đăng ký nghỉ phép hoặc liên hệ Admin để được cấp quyền chat riêng."
             )
             if update.callback_query:
-                await update.callback_query.answer("Bot chỉ hoạt động trong Group!", show_alert=True)
+                await update.callback_query.answer("Bạn chưa được Admin cấp quyền chat riêng!", show_alert=True)
             elif update.effective_message:
                 await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
             return False
@@ -218,7 +224,80 @@ class LeaveTelegramBot:
 
     # ==================== PRIVATE CHAT BLOCKER ====================
     async def on_private_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await self._guard_group(update, "private_dm_blocked")
+        if await self._guard_group(update, "private_dm"):
+            # Permitted DM user sent plain text -> show menu cleanly
+            uid, full_name, _ = _display_name(update)
+            await update.effective_message.reply_text(
+                self._welcome_text(full_name, uid),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_menu_kb(uid),
+            )
+
+    async def cmd_claim_admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Cho phép Chủ Bot nhận quyền OWNER 1 lần duy nhất khi chưa cấu hình OWNER_IDS."""
+        uid, full_name, username = _display_name(update)
+        chat = update.effective_chat
+        self.service.log_interaction(uid, full_name, username, chat.id if chat else 0, str(chat.type) if chat else "", "/claimadmin")
+        res = self.service.claim_initial_owner(uid, full_name, username, self.config.owner_ids)
+        await update.effective_message.reply_text(
+            res.message,
+            parse_mode=ParseMode.HTML,
+            reply_markup=self._main_menu_kb(uid) if res.ok else None,
+        )
+
+    async def cmd_allow_dm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/allowdm"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            await update.effective_message.reply_text("🔒 Chỉ <b>Admin (Owner)</b> mới có quyền cấp phép chat riêng!", parse_mode=ParseMode.HTML)
+            return
+        target_id, fallback_name = self._resolve_target_user_id(update, context.args or [])
+        if target_id is None:
+            await update.effective_message.reply_text(
+                "Cú pháp: <code>/allowdm TelegramUserID</code> (hoặc Reply tin nhắn của người đó trong Group).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        res = self.service.set_member_dm_permission(target_id, True, fallback_name=fallback_name)
+        await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
+
+    async def cmd_block_dm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/blockdm"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            await update.effective_message.reply_text("🔒 Chỉ <b>Admin (Owner)</b> mới có quyền chặn chat riêng!", parse_mode=ParseMode.HTML)
+            return
+        target_id, fallback_name = self._resolve_target_user_id(update, context.args or [])
+        if target_id is None:
+            await update.effective_message.reply_text(
+                "Cú pháp: <code>/blockdm TelegramUserID</code> (hoặc Reply tin nhắn của người đó trong Group).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        res = self.service.set_member_dm_permission(target_id, False, fallback_name=fallback_name)
+        await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
+
+    async def cmd_list_dm(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/dsdm"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            await update.effective_message.reply_text("🔒 Chỉ <b>Admin (Owner)</b> mới có quyền xem danh sách chat riêng!", parse_mode=ParseMode.HTML)
+            return
+        allowed = self.service.list_dm_allowed_members(self.config.owner_ids)
+        if not allowed:
+            await update.effective_message.reply_text("📋 Chưa có user nào ngoài Admin được cấp quyền chat riêng.")
+            return
+        lines = ["💬 <b>DANH SÁCH ĐƯỢC PHÉP CHAT RIÊNG (DM) VỚI BOT:</b>\n"]
+        for idx, m in enumerate(allowed, start=1):
+            u_tag = f" (@{html.escape(m.username)})" if m.username else ""
+            lines.append(
+                f"  {idx}. <b>{html.escape(m.display_name)}</b>{u_tag} — {_role_label(self.get_role(m.user_id))} [ID: <code>{m.user_id}</code>]"
+            )
+        lines.append("\n<i>Cấp quyền: <code>/allowdm ID</code> • Thu hồi: <code>/blockdm ID</code></i>")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
     # ==================== COMMAND HANDLERS ====================
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -233,16 +312,17 @@ class LeaveTelegramBot:
         )
 
     async def cmd_myid(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if not await self._guard_group(update, "/myid"):
-            return
-        uid, full_name, _ = _display_name(update)
+        uid, full_name, username = _display_name(update)
         chat = update.effective_chat
+        self.service.log_interaction(uid, full_name, username, chat.id if chat else 0, str(chat.type) if chat else "", "/myid")
         role = self.get_role(uid)
+        dm_ok = self.service.can_use_dm(uid, self.config.owner_ids, self.config.leader_ids)
         await update.effective_message.reply_text(
             f"👤 <b>{html.escape(full_name)}</b>\n"
             f"🆔 Telegram User ID: <code>{uid}</code>\n"
             f"🔑 Quyền hiện tại: <b>{_role_label(role)}</b>\n"
-            f"💬 Group ID hiện tại: <code>{chat.id if chat else 0}</code>",
+            f"💬 Chat riêng (DM): <b>{'✅ Được phép' if dm_ok else '🚫 Chỉ trong Group'}</b>\n"
+            f"🏷️ Chat ID: <code>{chat.id if chat else 0}</code>",
             parse_mode=ParseMode.HTML,
         )
 
@@ -461,6 +541,7 @@ class LeaveTelegramBot:
             f"• Username: {u_tag}\n"
             f"• Tên Telegram: <b>{html.escape(p.telegram_name)}</b>{official_line}\n"
             f"• Quyền hạn: <b>{_role_label(eff_role)}</b>\n"
+            f"• Chat riêng (DM): <b>{'💬 Được phép' if (p.allow_dm or eff_role == 'OWNER') else '🚫 Chặn (Chỉ Group)'}</b>\n"
             f"• Tổng lượt tương tác Bot: <b>{p.interaction_count}</b>\n"
             f"• Tương tác đầu: <code>{p.first_seen}</code>\n"
             f"• Tương tác gần nhất: <code>{p.last_seen}</code>\n"
@@ -994,6 +1075,10 @@ class LeaveTelegramBot:
         app = Application.builder().token(self.config.bot_token).build()
         app.add_handler(CommandHandler(["start", "menu", "help"], self.cmd_start))
         app.add_handler(CommandHandler("myid", self.cmd_myid))
+        app.add_handler(CommandHandler("claimadmin", self.cmd_claim_admin))
+        app.add_handler(CommandHandler("allowdm", self.cmd_allow_dm))
+        app.add_handler(CommandHandler("blockdm", self.cmd_block_dm))
+        app.add_handler(CommandHandler("dsdm", self.cmd_list_dm))
         app.add_handler(CommandHandler("dangky", self.cmd_register))
         app.add_handler(CommandHandler("tracuu", self.cmd_lookup))
         app.add_handler(CommandHandler("huy", self.cmd_cancel))

@@ -1,5 +1,10 @@
 # CHANGELOG — BotDangKyNghiPhep
 
+## [1.5.0] - 2026-12-14
+### Added
+- **Admin (`OWNER`) luôn được phép chat riêng (DM) với Bot**, kèm lệnh nhận quyền 1 lần duy nhất `/claimadmin`.
+- Thêm phân quyền chat riêng theo từng user (`allow_dm`): `/allowdm <ID>`, `/blockdm <ID>`, `/dsdm`.
+
 ## [1.4.0] - 2026-12-14
 ### Added
 - Hỗ trợ đăng ký **Nửa ngày (Sáng/Chiều)**, **1 ngày (Cả ngày)** và **Nhiều ngày liên tiếp (2–5 ngày hoặc nhập `DD/MM/YYYY-DD/MM/YYYY`)**.

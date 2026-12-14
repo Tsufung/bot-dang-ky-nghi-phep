@@ -34,6 +34,7 @@ class MemberProfile:
     telegram_name: str
     official_name: str
     role: str  # 'OWNER' | 'LEADER' | 'MEMBER'
+    allow_dm: bool
     interaction_count: int
     first_seen: str
     last_seen: str
@@ -204,6 +205,7 @@ class LeaveService:
                     telegram_name TEXT NOT NULL DEFAULT '',
                     official_name TEXT NOT NULL DEFAULT '',
                     role TEXT NOT NULL DEFAULT 'MEMBER',
+                    allow_dm INTEGER NOT NULL DEFAULT 0,
                     interaction_count INTEGER NOT NULL DEFAULT 0,
                     first_seen TEXT NOT NULL,
                     last_seen TEXT NOT NULL
@@ -211,6 +213,7 @@ class LeaveService:
                 """
             )
             self._ensure_column(conn, "members", "role", "TEXT NOT NULL DEFAULT 'MEMBER'")
+            self._ensure_column(conn, "members", "allow_dm", "INTEGER NOT NULL DEFAULT 0")
             self._ensure_column(conn, "members", "interaction_count", "INTEGER NOT NULL DEFAULT 0")
 
             conn.execute(
@@ -242,10 +245,14 @@ class LeaveService:
             telegram_name=str(row["telegram_name"] or ""),
             official_name=str(row["official_name"] or ""),
             role=str(row["role"] or "MEMBER"),
+            allow_dm=bool(int(row["allow_dm"] or 0)),
             interaction_count=int(row["interaction_count"] or 0),
             first_seen=str(row["first_seen"]),
             last_seen=str(row["last_seen"]),
         )
+
+    def _select_member_cols(self) -> str:
+        return "user_id, username, telegram_name, official_name, role, allow_dm, interaction_count, first_seen, last_seen"
 
     def _upsert_member(
         self,
@@ -261,8 +268,8 @@ class LeaveService:
         inc = 1 if increment_interaction else 0
         conn.execute(
             """
-            INSERT INTO members(user_id, username, telegram_name, official_name, role, interaction_count, first_seen, last_seen)
-            VALUES (?, ?, ?, '', 'MEMBER', ?, ?, ?)
+            INSERT INTO members(user_id, username, telegram_name, official_name, role, allow_dm, interaction_count, first_seen, last_seen)
+            VALUES (?, ?, ?, '', 'MEMBER', 0, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 username = excluded.username,
                 telegram_name = excluded.telegram_name,
@@ -272,10 +279,7 @@ class LeaveService:
             (user_id, clean_username, clean_tg_name, inc, now, now, inc),
         )
         row = conn.execute(
-            """
-            SELECT user_id, username, telegram_name, official_name, role, interaction_count, first_seen, last_seen
-            FROM members WHERE user_id = ?
-            """,
+            f"SELECT {self._select_member_cols()} FROM members WHERE user_id = ?",
             (user_id,),
         ).fetchone()
         return self._row_to_member(row)
@@ -335,13 +339,80 @@ class LeaveService:
     ) -> str:
         if user_id in owner_ids:
             return "OWNER"
-        if user_id in env_leader_ids:
-            return "LEADER"
         with self._connect() as conn:
             row = conn.execute("SELECT role FROM members WHERE user_id = ?", (user_id,)).fetchone()
+            if row and str(row["role"]) == "OWNER":
+                return "OWNER"
+            if user_id in env_leader_ids:
+                return "LEADER"
             if row and str(row["role"]) in VALID_ROLES:
                 return str(row["role"])
         return "MEMBER"
+
+    def has_any_owner(self, owner_ids: set[int]) -> bool:
+        if owner_ids:
+            return True
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM members WHERE role = 'OWNER' LIMIT 1").fetchone()
+            return row is not None
+
+    def claim_initial_owner(
+        self, user_id: int, telegram_name: str, username: str, owner_ids: set[int]
+    ) -> ActionResult:
+        if self.has_any_owner(owner_ids):
+            return ActionResult(
+                ok=False,
+                message="🔒 Bot đã có Chủ Bot (OWNER). Lệnh /claimadmin đã bị khóa!",
+            )
+        with self._connect() as conn:
+            member = self._upsert_member(conn, user_id, telegram_name, username)
+            conn.execute("UPDATE members SET role = 'OWNER', allow_dm = 1 WHERE user_id = ?", (user_id,))
+        return ActionResult(
+            ok=True,
+            message=(
+                f"👑 <b>ĐÃ KÍCH HOẠT QUYỀN CHỦ BOT (OWNER)!</b>\n"
+                f"• Tài khoản: <b>{member.display_name}</b> (ID: <code>{user_id}</code>)\n"
+                f"• Bạn đã có toàn quyền chat riêng (DM), phân quyền Leader (<code>/setleader</code>), "
+                f"cấp quyền chat riêng (<code>/allowdm</code>) và xem log tương tác (<code>/tuongtac</code>)!"
+            ),
+        )
+
+    def can_use_dm(self, user_id: int, owner_ids: set[int], env_leader_ids: set[int]) -> bool:
+        if self.get_effective_role(user_id, owner_ids, env_leader_ids) == "OWNER":
+            return True
+        with self._connect() as conn:
+            row = conn.execute("SELECT allow_dm FROM members WHERE user_id = ?", (user_id,)).fetchone()
+            return bool(row and int(row["allow_dm"] or 0) == 1)
+
+    def set_member_dm_permission(
+        self, user_id: int, allow: bool, fallback_name: str = ""
+    ) -> ActionResult:
+        now = self.now_iso()
+        clean_name = (fallback_name or "").strip() or f"User {user_id}"
+        val = 1 if allow else 0
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO members(user_id, username, telegram_name, official_name, role, allow_dm, interaction_count, first_seen, last_seen)
+                VALUES (?, '', ?, '', 'MEMBER', ?, 0, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET allow_dm = excluded.allow_dm, last_seen = excluded.last_seen
+                """,
+                (user_id, clean_name, val, now, now),
+            )
+            row = conn.execute(
+                f"SELECT {self._select_member_cols()} FROM members WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+            member = self._row_to_member(row)
+        status_txt = "💬 ĐƯỢC PHÉP CHAT RIÊNG (DM)" if allow else "🚫 ĐÃ CHẶN CHAT RIÊNG (Chỉ dùng trong Group)"
+        return ActionResult(
+            ok=True,
+            message=f"✅ Đã cập nhật quyền chat riêng cho <b>{member.display_name}</b> (ID: <code>{user_id}</code>) → <b>{status_txt}</b>.",
+        )
+
+    def list_dm_allowed_members(self, owner_ids: set[int]) -> list[MemberProfile]:
+        members = self.list_members()
+        return [m for m in members if m.allow_dm or m.role == "OWNER" or m.user_id in owner_ids]
 
     def set_member_role(self, user_id: int, role: str, fallback_name: str = "") -> ActionResult:
         role_up = role.upper()
@@ -352,14 +423,14 @@ class LeaveService:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO members(user_id, username, telegram_name, official_name, role, interaction_count, first_seen, last_seen)
-                VALUES (?, '', ?, '', ?, 0, ?, ?)
+                INSERT INTO members(user_id, username, telegram_name, official_name, role, allow_dm, interaction_count, first_seen, last_seen)
+                VALUES (?, '', ?, '', ?, 0, 0, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET role = excluded.role, last_seen = excluded.last_seen
                 """,
                 (user_id, clean_name, role_up, now, now),
             )
             row = conn.execute(
-                "SELECT user_id, username, telegram_name, official_name, role, interaction_count, first_seen, last_seen FROM members WHERE user_id = ?",
+                f"SELECT {self._select_member_cols()} FROM members WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
             member = self._row_to_member(row)
@@ -377,8 +448,8 @@ class LeaveService:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT INTO members(user_id, username, telegram_name, official_name, role, interaction_count, first_seen, last_seen)
-                VALUES (?, '', ?, ?, 'MEMBER', 0, ?, ?)
+                INSERT INTO members(user_id, username, telegram_name, official_name, role, allow_dm, interaction_count, first_seen, last_seen)
+                VALUES (?, '', ?, ?, 'MEMBER', 0, 0, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     official_name = excluded.official_name,
                     last_seen = excluded.last_seen
@@ -397,10 +468,7 @@ class LeaveService:
     def list_members(self) -> list[MemberProfile]:
         with self._connect() as conn:
             rows = conn.execute(
-                """
-                SELECT user_id, username, telegram_name, official_name, role, interaction_count, first_seen, last_seen
-                FROM members ORDER BY last_seen DESC
-                """
+                f"SELECT {self._select_member_cols()} FROM members ORDER BY last_seen DESC"
             ).fetchall()
         return [self._row_to_member(r) for r in rows]
 
@@ -413,7 +481,7 @@ class LeaveService:
         out: list[tuple[int, str, str, str]] = []
         for uid in sorted(all_ids):
             m = members_by_id.get(uid)
-            role = "OWNER" if uid in owner_ids else "LEADER"
+            role = "OWNER" if (uid in owner_ids or (m and m.role == "OWNER")) else "LEADER"
             name = m.display_name if m else f"User {uid}"
             uname = m.username if m else ""
             out.append((uid, name, uname, role))
@@ -423,10 +491,7 @@ class LeaveService:
     def get_member_detail(self, user_id: int) -> MemberDetail | None:
         with self._connect() as conn:
             row = conn.execute(
-                """
-                SELECT user_id, username, telegram_name, official_name, role, interaction_count, first_seen, last_seen
-                FROM members WHERE user_id = ?
-                """,
+                f"SELECT {self._select_member_cols()} FROM members WHERE user_id = ?",
                 (user_id,),
             ).fetchone()
             if not row:
