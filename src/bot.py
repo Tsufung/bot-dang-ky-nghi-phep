@@ -5,17 +5,19 @@ import logging
 from datetime import date, timedelta
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.constants import ParseMode
+from telegram.constants import ChatType, ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
 from .config import BotConfig, load_config
 from .holidays_vn import format_date_vi, format_date_with_weekday, parse_user_date
-from .leave_service import DaySlotStatus, LeaveService
+from .leave_service import DaySlotStatus, LeaveRecord, LeaveService
 
 logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -31,6 +33,22 @@ def _display_name(update: Update) -> tuple[int, str, str]:
     if not full:
         full = user.username or f"User {user.id}"
     return user.id, full, user.username or ""
+
+
+def _role_label(role: str) -> str:
+    if role == "OWNER":
+        return "👑 OWNER (Chủ Bot)"
+    if role == "LEADER":
+        return "⭐ LEADER (Duyệt đơn)"
+    return "🛠️ MEMBER (Kỹ thuật)"
+
+
+def _status_badge(status: str) -> str:
+    if status == "APPROVED":
+        return "✅ Đã duyệt"
+    if status == "REJECTED":
+        return "❌ Từ chối"
+    return "⏳ Chờ duyệt"
 
 
 def _slot_badge(st: DaySlotStatus) -> str:
@@ -50,12 +68,13 @@ def _format_day_detail(st: DaySlotStatus) -> str:
     )
     if not st.booked:
         return header + "✨ Chưa có kỹ thuật nào đăng ký nghỉ ngày này."
-    lines = [header + "👥 <b>Danh sách đã đăng ký:</b>"]
+    lines = [header + "👥 <b>Danh sách đang giữ suất:</b>"]
     for idx, rec in enumerate(st.booked, start=1):
         u_tag = f" (@{html.escape(rec.username)})" if rec.username else ""
         r_tag = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
         lines.append(
-            f"  {idx}. <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>]{r_tag} [#{rec.id}]"
+            f"  {idx}. <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>] "
+            f"[{_status_badge(rec.status)}]{r_tag} [#{rec.id}]"
         )
     return "\n".join(lines)
 
@@ -65,8 +84,39 @@ class LeaveTelegramBot:
         self.config = config
         self.service = service
 
-    def is_leader(self, user_id: int) -> bool:
-        return user_id in self.config.leader_ids
+    def get_role(self, user_id: int) -> str:
+        return self.service.get_effective_role(
+            user_id, self.config.owner_ids, self.config.leader_ids
+        )
+
+    def is_owner(self, user_id: int) -> bool:
+        return self.get_role(user_id) == "OWNER"
+
+    def can_approve(self, user_id: int) -> bool:
+        return self.get_role(user_id) in ("OWNER", "LEADER")
+
+    def _leader_mentions_line(self) -> str:
+        leaders = self.service.list_leaders(self.config.owner_ids, self.config.leader_ids)
+        if not leaders:
+            return "📣 <i>Chưa cấu hình Leader duyệt đơn (Chủ bot dùng /setleader).</i>"
+        tags = []
+        for uid, name, uname, _ in leaders:
+            if uname:
+                tags.append(f"@{html.escape(uname)}")
+            else:
+                tags.append(f'<a href="tg://user?id={uid}">{html.escape(name)}</a>')
+        return "📣 Thông báo Leader duyệt đơn: " + ", ".join(tags)
+
+    def _approval_kb(self, record_id: int) -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(f"✅ Duyệt đơn #{record_id}", callback_data=f"approve:{record_id}"),
+                    InlineKeyboardButton(f"❌ Từ chối đơn #{record_id}", callback_data=f"reject:{record_id}"),
+                ],
+                [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
+            ]
+        )
 
     def _main_menu_kb(self, user_id: int) -> InlineKeyboardMarkup:
         rows = [
@@ -79,32 +129,101 @@ class LeaveTelegramBot:
                 InlineKeyboardButton("❌ Hủy đơn nghỉ", callback_data="menu:cancel"),
             ],
         ]
-        if self.is_leader(user_id):
+        if self.can_approve(user_id):
             rows.append(
-                [InlineKeyboardButton("👑 Báo cáo Leader (30 ngày tới)", callback_data="menu:leader")]
+                [
+                    InlineKeyboardButton("⏳ Đơn chờ duyệt", callback_data="menu:pending"),
+                    InlineKeyboardButton("👑 Báo cáo Leader", callback_data="menu:leader"),
+                ]
+            )
+        if self.is_owner(user_id):
+            rows.append(
+                [
+                    InlineKeyboardButton("👥 Danh sách User", callback_data="menu:members"),
+                    InlineKeyboardButton("🕵️ Log tương tác", callback_data="menu:logs"),
+                ]
             )
         return InlineKeyboardMarkup(rows)
 
     def _welcome_text(self, full_name: str, user_id: int) -> str:
-        role = "👑 Leader / Quản lý" if self.is_leader(user_id) else "🛠️ Kỹ thuật viên"
+        role = self.get_role(user_id)
+        owner_block = ""
+        if role == "OWNER":
+            owner_block = (
+                "\n\n👑 <b>Lệnh Quản Trị Chủ Bot (Owner):</b>\n"
+                "  – <code>/setleader ID</code> (hoặc reply tin nhắn): Cấp quyền Leader duyệt đơn\n"
+                "  – <code>/unsetleader ID</code> (hoặc reply): Hạ quyền Leader\n"
+                "  – <code>/dsleader</code> : Xem danh sách Leader được duyệt\n"
+                "  – <code>/xemuser ID</code> (hoặc reply): Xem thông tin chi tiết user\n"
+                "  – <code>/tuongtac</code> : Xem ai vừa tương tác với bot\n"
+                "  – <code>/danhsachnv</code> : Danh sách tất cả user đã tương tác"
+            )
         return (
-            f"Xin chào <b>{html.escape(full_name)}</b> ({role})!\n\n"
-            f"📌 <b>Bot Quản Lý & Đăng Ký Lịch Nghỉ Phép</b>\n"
-            f"• Các ngày <b>Thứ 2</b>, <b>Thứ 6</b> và <b>Ngày lễ</b> chỉ cho phép tối đa "
-            f"<b>{self.config.max_slots_restricted} suất nghỉ/ngày</b>.\n"
-            f"• Yêu cầu đăng ký sớm tối thiểu <b>{self.config.min_advance_days} ngày</b> trước ngày nghỉ "
-            f"(cách 1–2 ngày không thể đăng ký).\n"
-            f"• 🔒 <b>Định danh chính chủ bằng Telegram ID (<code>{user_id}</code>)</b>: Mỗi kỹ thuật tự dùng tài khoản cá nhân, không đăng ký hộ.\n"
-            f"• Chọn nút bên dưới hoặc dùng lệnh nhanh:\n"
-            f"  – <code>/dangky DD/MM/YYYY [lý do]</code> : Đăng ký nghỉ\n"
-            f"  – <code>/tracuu DD/MM/YYYY</code> : Kiểm tra slot ngày cụ thể\n"
-            f"  – <code>/huy DD/MM/YYYY</code> : Hủy đơn nghỉ của bạn\n"
-            f"  – <code>/lichcuatoi</code> : Xem lịch nghỉ đã đăng ký\n"
-            f"  – <code>/myid</code> : Xem Telegram ID của bạn"
+            f"Xin chào <b>{html.escape(full_name)}</b> ({_role_label(role)})!\n\n"
+            f"📌 <b>Bot Đăng Ký & Duyệt Lịch Nghỉ Phép (Chỉ hoạt động trong Group)</b>\n"
+            f"• <b>Thứ 2, Thứ 6 & Ngày lễ:</b> Tối đa <b>{self.config.max_slots_restricted} suất/ngày</b>.\n"
+            f"• <b>Đăng ký sớm:</b> Tối thiểu <b>{self.config.min_advance_days} ngày</b> trước ngày nghỉ.\n"
+            f"• <b>Quy trình:</b> Kỹ thuật đăng ký → ⏳ Chờ duyệt → Leader bấm <b>✅ Duyệt</b> hoặc <b>❌ Từ chối</b>.\n"
+            f"• 🔒 Định danh chính chủ theo Telegram ID (<code>{user_id}</code>).\n\n"
+            f"• Lệnh nhanh: <code>/dangky DD/MM/YYYY [lý do]</code> • <code>/tracuu DD/MM/YYYY</code> • <code>/huy DD/MM/YYYY</code> • <code>/dsleader</code> • <code>/myid</code>"
+            f"{owner_block}"
         )
+
+    # ==================== GROUP-ONLY GUARD & INTERACTION LOGGING ====================
+    async def _guard_group(self, update: Update, action_label: str) -> bool:
+        chat = update.effective_chat
+        user = update.effective_user
+        if not chat or not user:
+            return False
+
+        uid, full_name, username = _display_name(update)
+        self.service.log_interaction(uid, full_name, username, chat.id, str(chat.type), action_label)
+
+        if chat.type == ChatType.PRIVATE:
+            msg = (
+                "🚫 <b>Bot chỉ hoạt động trong Group kỹ thuật, không hỗ trợ chat riêng!</b>\n"
+                "Vui lòng vào Group để đăng ký nghỉ phép hoặc tra cứu."
+            )
+            if update.callback_query:
+                await update.callback_query.answer("Bot chỉ hoạt động trong Group!", show_alert=True)
+            elif update.effective_message:
+                await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
+            return False
+
+        if self.config.allowed_group_ids and chat.id not in self.config.allowed_group_ids:
+            if update.callback_query:
+                await update.callback_query.answer("Group này chưa được cấp phép dùng bot!", show_alert=True)
+            elif update.effective_message:
+                await update.effective_message.reply_text(
+                    f"🚫 Group này (<code>{chat.id}</code>) chưa được cấp phép sử dụng bot.",
+                    parse_mode=ParseMode.HTML,
+                )
+            return False
+
+        return True
+
+    def _resolve_target_user_id(
+        self, update: Update, args: list[str]
+    ) -> tuple[int | None, str]:
+        """Lấy target_user_id từ tham số đầu tiên hoặc từ tin nhắn đang Reply trong Group."""
+        if args and args[0].isdigit():
+            return int(args[0]), ""
+        msg = update.effective_message
+        if msg and msg.reply_to_message and msg.reply_to_message.from_user:
+            ru = msg.reply_to_message.from_user
+            rname = " ".join(p for p in [ru.first_name, ru.last_name] if p).strip() or (ru.username or f"User {ru.id}")
+            self.service.sync_member(ru.id, rname, ru.username or "")
+            return ru.id, rname
+        return None, ""
+
+    # ==================== PRIVATE CHAT BLOCKER ====================
+    async def on_private_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await self._guard_group(update, "private_dm_blocked")
 
     # ==================== COMMAND HANDLERS ====================
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/start"):
+            return
         uid, full_name, username = _display_name(update)
         member = self.service.sync_member(uid, full_name, username)
         await update.effective_message.reply_text(
@@ -114,14 +233,23 @@ class LeaveTelegramBot:
         )
 
     async def cmd_myid(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/myid"):
+            return
         uid, full_name, _ = _display_name(update)
-        role = "Leader" if self.is_leader(uid) else "Thành viên"
+        chat = update.effective_chat
+        role = self.get_role(uid)
         await update.effective_message.reply_text(
-            f"👤 <b>{html.escape(full_name)}</b>\n🆔 Telegram User ID: <code>{uid}</code>\n🔑 Quyền hiện tại: <b>{role}</b>",
+            f"👤 <b>{html.escape(full_name)}</b>\n"
+            f"🆔 Telegram User ID: <code>{uid}</code>\n"
+            f"🔑 Quyền hiện tại: <b>{_role_label(role)}</b>\n"
+            f"💬 Group ID hiện tại: <code>{chat.id if chat else 0}</code>",
             parse_mode=ParseMode.HTML,
         )
 
     async def cmd_register(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        raw_arg = " ".join(context.args) if context.args else ""
+        if not await self._guard_group(update, f"/dangky {raw_arg}".strip()):
+            return
         uid, full_name, username = _display_name(update)
         if not context.args:
             await self._send_register_picker(update, is_callback=False)
@@ -129,20 +257,30 @@ class LeaveTelegramBot:
         d = parse_user_date(context.args[0])
         if not d:
             await update.effective_message.reply_text(
-                "⚠️ Sai định dạng ngày. Vui lòng nhập theo dạng <code>/dangky DD/MM/YYYY [lý do]</code>\nVí dụ: <code>/dangky 25/12/2026 Về quê</code>",
+                "⚠️ Sai định dạng ngày. Ví dụ: <code>/dangky 25/12/2026 Về quê</code>",
                 parse_mode=ParseMode.HTML,
             )
             return
         reason = " ".join(context.args[1:])
         res = self.service.register_leave(d, uid, full_name, username=username, reason=reason)
-        await update.effective_message.reply_text(
-            res.message,
-            parse_mode=ParseMode.HTML,
-            reply_markup=self._main_menu_kb(uid),
-        )
+        if res.ok and res.record_id is not None:
+            full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+            await update.effective_message.reply_text(
+                full_msg,
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._approval_kb(res.record_id),
+            )
+        else:
+            await update.effective_message.reply_text(
+                res.message,
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_menu_kb(uid),
+            )
 
     async def cmd_lookup(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        uid, _, _ = _display_name(update)
+        raw_arg = " ".join(context.args) if context.args else ""
+        if not await self._guard_group(update, f"/tracuu {raw_arg}".strip()):
+            return
         if not context.args:
             await self._send_upcoming_lookup(update, is_callback=False)
             return
@@ -168,6 +306,9 @@ class LeaveTelegramBot:
         )
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        raw_arg = " ".join(context.args) if context.args else ""
+        if not await self._guard_group(update, f"/huy {raw_arg}".strip()):
+            return
         uid, _, _ = _display_name(update)
         if not context.args:
             await self._send_cancel_picker(update, is_callback=False)
@@ -185,25 +326,135 @@ class LeaveTelegramBot:
         )
 
     async def cmd_my_leaves(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/lichcuatoi"):
+            return
         await self._send_my_leaves(update, is_callback=False)
 
-    # ==================== LEADER COMMANDS ====================
-    async def cmd_leader_report(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    async def cmd_list_leaders(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/dsleader"):
+            return
+        leaders = self.service.list_leaders(self.config.owner_ids, self.config.leader_ids)
+        if not leaders:
+            await update.effective_message.reply_text(
+                "📋 Chưa có Owner/Leader nào được cấu hình. Hãy thêm `OWNER_IDS` trên server rồi dùng `/setleader`."
+            )
+            return
+        lines = ["👑 <b>DANH SÁCH OWNER & LEADER CÓ QUYỀN DUYỆT ĐƠN:</b>\n"]
+        for idx, (uid, name, uname, role) in enumerate(leaders, start=1):
+            u_tag = f" (@{html.escape(uname)})" if uname else ""
+            lines.append(f"  {idx}. <b>{html.escape(name)}</b>{u_tag} — {_role_label(role)} [ID: <code>{uid}</code>]")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
+    # ==================== OWNER / LEADER COMMANDS ====================
+    async def cmd_set_leader(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/setleader"):
+            return
         uid, _, _ = _display_name(update)
-        if not self.is_leader(uid):
-            await update.effective_message.reply_text("🔒 Lệnh này chỉ dành cho Leader (cấu hình LEADER_IDS trong .env).")
+        if not self.is_owner(uid):
+            await update.effective_message.reply_text("🔒 Chỉ <b>Owner (Chủ Bot)</b> mới có quyền phân quyền Leader!", parse_mode=ParseMode.HTML)
+            return
+        target_id, fallback_name = self._resolve_target_user_id(update, context.args or [])
+        if target_id is None:
+            await update.effective_message.reply_text(
+                "Cú pháp: <code>/setleader TelegramUserID</code>\nHoặc <b>Reply</b> tin nhắn của người cần cấp quyền trong Group rồi gõ <code>/setleader</code>.",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        res = self.service.set_member_role(target_id, "LEADER", fallback_name=fallback_name)
+        await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
+
+    async def cmd_unset_leader(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/unsetleader"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            await update.effective_message.reply_text("🔒 Chỉ <b>Owner (Chủ Bot)</b> mới có quyền thu hồi Leader!", parse_mode=ParseMode.HTML)
+            return
+        target_id, fallback_name = self._resolve_target_user_id(update, context.args or [])
+        if target_id is None:
+            await update.effective_message.reply_text(
+                "Cú pháp: <code>/unsetleader TelegramUserID</code> (hoặc Reply tin nhắn của người đó).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        res = self.service.set_member_role(target_id, "MEMBER", fallback_name=fallback_name)
+        await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
+
+    async def cmd_view_user(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/xemuser"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Owner hoặc Leader mới có quyền xem hồ sơ user.")
+            return
+        target_id, _ = self._resolve_target_user_id(update, context.args or [])
+        if target_id is None:
+            await update.effective_message.reply_text(
+                "Cú pháp: <code>/xemuser TelegramUserID</code> (hoặc Reply tin nhắn của thành viên trong Group).",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        detail = self.service.get_member_detail(target_id)
+        if not detail:
+            await update.effective_message.reply_text(
+                f"⚠️ Chưa có dữ liệu tương tác của ID <code>{target_id}</code>.", parse_mode=ParseMode.HTML
+            )
+            return
+        p = detail.profile
+        eff_role = self.get_role(p.user_id)
+        u_tag = f"@{html.escape(p.username)}" if p.username else "(Chưa đặt username)"
+        official_line = f"\n🔒 Tên chính thức: <b>{html.escape(p.official_name)}</b>" if p.official_name else ""
+        text = (
+            f"👤 <b>HỒ SƠ NGƯỜI DÙNG</b>\n"
+            f"• ID: <code>{p.user_id}</code>\n"
+            f"• Username: {u_tag}\n"
+            f"• Tên Telegram: <b>{html.escape(p.telegram_name)}</b>{official_line}\n"
+            f"• Quyền hạn: <b>{_role_label(eff_role)}</b>\n"
+            f"• Tổng lượt tương tác Bot: <b>{p.interaction_count}</b>\n"
+            f"• Tương tác đầu: <code>{p.first_seen}</code>\n"
+            f"• Tương tác gần nhất: <code>{p.last_seen}</code>\n"
+            f"• Lịch sử đơn nghỉ: <b>{detail.total_requests}</b> đơn "
+            f"(⏳ {detail.pending_count} chờ • ✅ {detail.approved_count} duyệt • ❌ {detail.rejected_count} từ chối)"
+        )
+        await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
+
+    async def cmd_interactions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/tuongtac"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            await update.effective_message.reply_text("🔒 Chỉ <b>Owner (Chủ Bot)</b> mới có quyền xem nhật ký tương tác!", parse_mode=ParseMode.HTML)
+            return
+        await self._send_interaction_logs(update, is_callback=False)
+
+    async def cmd_pending(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/choduyet"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Owner hoặc Leader mới có quyền duyệt đơn.")
+            return
+        await self._send_pending_list(update, is_callback=False)
+
+    async def cmd_leader_report(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/baocao"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Lệnh này chỉ dành cho Owner / Leader.")
             return
         await self._send_leader_report(update, is_callback=False)
 
     async def cmd_add_holiday(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/themle"):
+            return
         uid, _, _ = _display_name(update)
-        if not self.is_leader(uid):
-            await update.effective_message.reply_text("🔒 Chỉ Leader mới có quyền thêm ngày lễ.")
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Owner / Leader mới có quyền thêm ngày lễ.")
             return
         if not context.args:
             await update.effective_message.reply_text(
-                "Cú pháp: <code>/themle DD/MM/YYYY Tên ngày lễ</code>\nVí dụ: <code>/themle 29/01/2027 Tết Âm Lịch</code>",
-                parse_mode=ParseMode.HTML,
+                "Cú pháp: <code>/themle DD/MM/YYYY Tên ngày lễ</code>", parse_mode=ParseMode.HTML
             )
             return
         d = parse_user_date(context.args[0])
@@ -215,9 +466,11 @@ class LeaveTelegramBot:
         await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
 
     async def cmd_remove_holiday(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/xoale"):
+            return
         uid, _, _ = _display_name(update)
-        if not self.is_leader(uid):
-            await update.effective_message.reply_text("🔒 Chỉ Leader mới có quyền xóa ngày lễ.")
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Owner / Leader mới có quyền xóa ngày lễ.")
             return
         if not context.args:
             await update.effective_message.reply_text("Cú pháp: <code>/xoale DD/MM/YYYY</code>", parse_mode=ParseMode.HTML)
@@ -230,50 +483,41 @@ class LeaveTelegramBot:
         await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
 
     async def cmd_leader_cancel_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/huyho"):
+            return
         uid, _, _ = _display_name(update)
-        if not self.is_leader(uid):
-            await update.effective_message.reply_text("🔒 Chỉ Leader mới có quyền hủy hộ đơn của thành viên.")
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Owner / Leader mới có quyền hủy hộ đơn.")
             return
         if not context.args or not context.args[0].isdigit():
-            await update.effective_message.reply_text("Cú pháp: <code>/huyho MãĐơn</code> (ví dụ: <code>/huyho 12</code>)", parse_mode=ParseMode.HTML)
+            await update.effective_message.reply_text("Cú pháp: <code>/huyho MãĐơn</code>", parse_mode=ParseMode.HTML)
             return
         res = self.service.cancel_leave_by_id(int(context.args[0]))
         await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
 
     async def cmd_leader_set_name(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        uid, _, _ = _display_name(update)
-        if not self.is_leader(uid):
-            await update.effective_message.reply_text("🔒 Chỉ Leader mới có quyền đặt tên chính thức theo ID.")
+        if not await self._guard_group(update, "/datten"):
             return
-        if len(context.args) < 2 or not context.args[0].isdigit():
+        uid, _, _ = _display_name(update)
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Owner / Leader mới có quyền đặt tên chính thức theo ID.")
+            return
+        if len(context.args or []) < 2 or not context.args[0].isdigit():
             await update.effective_message.reply_text(
-                "Cú pháp: <code>/datten TelegramUserID Tên chính thức</code>\nVí dụ: <code>/datten 123456789 Nguyễn Văn A</code>",
-                parse_mode=ParseMode.HTML,
+                "Cú pháp: <code>/datten TelegramUserID Tên chính thức</code>", parse_mode=ParseMode.HTML
             )
             return
-        target_uid = int(context.args[0])
-        official_name = " ".join(context.args[1:])
-        res = self.service.set_member_official_name(target_uid, official_name)
+        res = self.service.set_member_official_name(int(context.args[0]), " ".join(context.args[1:]))
         await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
 
     async def cmd_leader_members(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/danhsachnv"):
+            return
         uid, _, _ = _display_name(update)
-        if not self.is_leader(uid):
-            await update.effective_message.reply_text("🔒 Chỉ Leader mới có quyền xem danh sách nhân sự.")
+        if not self.can_approve(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Owner / Leader mới có quyền xem danh sách nhân sự.")
             return
-        members = self.service.list_members()
-        if not members:
-            await update.effective_message.reply_text("📋 Chưa có thành viên nào tương tác với bot.")
-            return
-        lines = [f"👥 <b>DANH SÁCH KỸ THUẬT ĐÃ ĐỊNH DANH ({len(members)} người):</b>\n"]
-        for idx, m in enumerate(members, start=1):
-            u_tag = f" (@{html.escape(m.username)})" if m.username else ""
-            lock_tag = " 🔒" if m.official_name else ""
-            lines.append(
-                f"  {idx}. <b>{html.escape(m.display_name)}</b>{lock_tag}{u_tag} — ID: <code>{m.user_id}</code>"
-            )
-        lines.append("\n<i>Khóa tên chính thức: <code>/datten UserID Tên chính thức</code></i>")
-        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+        await self._send_members_list(update, is_callback=False)
 
     # ==================== INLINE UI VIEWS ====================
     async def _reply_or_edit(
@@ -301,8 +545,8 @@ class LeaveTelegramBot:
         text = (
             "📝 <b>CHỌN NGÀY THỨ 2 / THỨ 6 / NGÀY LỄ ĐỂ ĐĂNG KÝ NGHỈ</b>\n"
             f"<i>(Tối đa {self.config.max_slots_restricted} suất/ngày • Phải đăng ký sớm từ "
-            f"{self.config.min_advance_days} ngày trở lên, từ {format_date_vi(min_date)}. "
-            "Hoặc gõ: <code>/dangky DD/MM/YYYY Lý do</code>)</i>"
+            f"{self.config.min_advance_days} ngày trở lên, từ {format_date_vi(min_date)} • Cần Leader duyệt.\n"
+            "Muốn kèm lý do gõ: <code>/dangky DD/MM/YYYY Lý do</code>)</i>"
         )
         await self._reply_or_edit(update, text, InlineKeyboardMarkup(rows), is_callback)
 
@@ -311,11 +555,12 @@ class LeaveTelegramBot:
         lines = ["📅 <b>TRA CỨU SLOT NGHỈ (THỨ 2 • THỨ 6 • NGÀY LỄ SẮP TỚI)</b>\n"]
         rows = []
         for st in days:
-            names = ", ".join(html.escape(r.full_name) for r in st.booked) if st.booked else "<i>Trống</i>"
-            lines.append(
-                f"• <b>{format_date_with_weekday(st.target_date)}</b> [{_slot_badge(st)}]\n"
-                f"   └ {names}"
+            names = (
+                ", ".join(f"{html.escape(r.full_name)} ({_status_badge(r.status)})" for r in st.booked)
+                if st.booked
+                else "<i>Trống</i>"
             )
+            lines.append(f"• <b>{format_date_with_weekday(st.target_date)}</b> [{_slot_badge(st)}]\n   └ {names}")
             rows.append(
                 [
                     InlineKeyboardButton(
@@ -336,7 +581,9 @@ class LeaveTelegramBot:
             lines = ["📋 <b>LỊCH NGHỈ PHÉP SẮP TỚI CỦA BẠN:</b>\n"]
             for rec in recs:
                 r_txt = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
-                lines.append(f"• <b>{format_date_with_weekday(rec.leave_date)}</b>{r_txt} [#{rec.id}]")
+                lines.append(
+                    f"• <b>{format_date_with_weekday(rec.leave_date)}</b> [{_status_badge(rec.status)}]{r_txt} [#{rec.id}]"
+                )
             text = "\n".join(lines)
         kb = InlineKeyboardMarkup(
             [
@@ -354,16 +601,39 @@ class LeaveTelegramBot:
         if not recs:
             text = "📋 Bạn không có đơn nghỉ sắp tới nào để hủy."
         else:
-            text = "❌ <b>CHỌN ĐƠN NGHỈ MUỐN HỦY:</b>\n<i>(Hủy xong suất nghỉ sẽ lập tức mở lại cho thành viên khác)</i>"
+            text = "❌ <b>CHỌN ĐƠN NGHỈ MUỐN HỦY:</b>\n<i>(Hủy xong suất nghỉ sẽ lập tức mở lại cho team)</i>"
             for rec in recs:
                 rows.append(
                     [
                         InlineKeyboardButton(
-                            f"🗑️ Hủy {format_date_with_weekday(rec.leave_date)}",
+                            f"🗑️ Hủy {format_date_with_weekday(rec.leave_date)} [{_status_badge(rec.status)}]",
                             callback_data=f"cancel:{rec.leave_date.isoformat()}",
                         )
                     ]
                 )
+        rows.append([InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")])
+        await self._reply_or_edit(update, text, InlineKeyboardMarkup(rows), is_callback)
+
+    async def _send_pending_list(self, update: Update, is_callback: bool) -> None:
+        pending = self.service.get_pending_leaves()
+        rows = []
+        if not pending:
+            text = "✨ Hiện không có đơn nghỉ phép nào đang chờ duyệt."
+        else:
+            lines = [f"⏳ <b>DANH SÁCH ĐƠN ĐANG CHỜ LEADER DUYỆT ({len(pending)} đơn):</b>\n"]
+            for rec in pending[:10]:
+                reason = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
+                lines.append(
+                    f"• <b>#{rec.id}</b> | <b>{format_date_with_weekday(rec.leave_date)}</b>\n"
+                    f"   👤 <b>{html.escape(rec.full_name)}</b> [ID: <code>{rec.user_id}</code>]{reason}"
+                )
+                rows.append(
+                    [
+                        InlineKeyboardButton(f"✅ Duyệt #{rec.id}", callback_data=f"approve:{rec.id}"),
+                        InlineKeyboardButton(f"❌ Từ chối #{rec.id}", callback_data=f"reject:{rec.id}"),
+                    ]
+                )
+            text = "\n".join(lines)
         rows.append([InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")])
         await self._reply_or_edit(update, text, InlineKeyboardMarkup(rows), is_callback)
 
@@ -378,7 +648,7 @@ class LeaveTelegramBot:
         if not recs:
             lines.append("✨ Chưa có thành viên nào đăng ký nghỉ trong 30 ngày tới.")
         else:
-            by_day: dict[date, list] = {}
+            by_day: dict[date, list[LeaveRecord]] = {}
             for r in recs:
                 by_day.setdefault(r.leave_date, []).append(r)
             for d, items in sorted(by_day.items()):
@@ -388,7 +658,8 @@ class LeaveTelegramBot:
                     u_tag = f" (@{html.escape(rec.username)})" if rec.username else ""
                     reason = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
                     lines.append(
-                        f"   • <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>]{reason} [#{rec.id}]"
+                        f"   • <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>] "
+                        f"[{_status_badge(rec.status)}]{reason} [#{rec.id}]"
                     )
 
         custom_holidays = self.service.list_custom_holidays(start)
@@ -398,22 +669,60 @@ class LeaveTelegramBot:
                 lines.append(f"   • {format_date_vi(hd)}: {html.escape(hname)}")
 
         lines.append(
-            "\n<i>Lệnh Leader: /themle DD/MM/YYYY Tên lễ • /xoale DD/MM/YYYY • /huyho MãĐơn • /danhsachnv • /datten ID Tên</i>"
+            "\n<i>Lệnh quản lý: /choduyet • /themle • /xoale • /huyho • /danhsachnv • /xemuser • /datten</i>"
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")]])
         await self._reply_or_edit(update, "\n".join(lines), kb, is_callback)
+
+    async def _send_members_list(self, update: Update, is_callback: bool) -> None:
+        members = self.service.list_members()
+        if not members:
+            text = "📋 Chưa có thành viên nào tương tác với bot."
+        else:
+            lines = [f"👥 <b>DANH SÁCH USER ĐÃ TƯƠNG TÁC ({len(members)} người):</b>\n"]
+            for idx, m in enumerate(members[:25], start=1):
+                eff_role = self.get_role(m.user_id)
+                u_tag = f" (@{html.escape(m.username)})" if m.username else ""
+                lines.append(
+                    f"  {idx}. <b>{html.escape(m.display_name)}</b>{u_tag} — {_role_label(eff_role)}\n"
+                    f"     🆔 <code>{m.user_id}</code> • {m.interaction_count} lượt • Gần nhất: <code>{m.last_seen}</code>"
+                )
+            lines.append("\n<i>Xem chi tiết: <code>/xemuser ID</code> • Cấp Leader: <code>/setleader ID</code></i>")
+            text = "\n".join(lines)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")]])
+        await self._reply_or_edit(update, text, kb, is_callback)
+
+    async def _send_interaction_logs(self, update: Update, is_callback: bool) -> None:
+        logs = self.service.get_recent_interactions(limit=20)
+        if not logs:
+            text = "🕵️ Chưa có nhật ký tương tác nào."
+        else:
+            lines = ["🕵️ <b>NHẬT KÝ 20 TƯƠNG TÁC GẦN NHẤT VỚI BOT:</b>\n"]
+            for lg in logs:
+                u_tag = f" (@{html.escape(lg.username)})" if lg.username else ""
+                chat_tag = "🔒DM" if lg.chat_type == "private" else "👥Group"
+                lines.append(
+                    f"• <code>{lg.created_at[5:16]}</code> | {chat_tag} | "
+                    f"<b>{html.escape(lg.full_name)}</b>{u_tag} [<code>{lg.user_id}</code>] → <code>{html.escape(lg.action)}</code>"
+                )
+            text = "\n".join(lines)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")]])
+        await self._reply_or_edit(update, text, kb, is_callback)
 
     # ==================== CALLBACK HANDLER ====================
     async def on_callback(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
         if not query or not query.data:
             return
+        data = query.data
+        if not await self._guard_group(update, f"btn:{data}"):
+            return
         await query.answer()
         uid, full_name, username = _display_name(update)
-        data = query.data
+        member = self.service.sync_member(uid, full_name, username)
 
         if data == "menu:home":
-            await self._reply_or_edit(update, self._welcome_text(full_name, uid), self._main_menu_kb(uid), True)
+            await self._reply_or_edit(update, self._welcome_text(member.display_name, uid), self._main_menu_kb(uid), True)
         elif data == "menu:register":
             await self._send_register_picker(update, True)
         elif data == "menu:lookup":
@@ -422,17 +731,50 @@ class LeaveTelegramBot:
             await self._send_my_leaves(update, True)
         elif data == "menu:cancel":
             await self._send_cancel_picker(update, True)
+        elif data == "menu:pending":
+            if self.can_approve(uid):
+                await self._send_pending_list(update, True)
+            else:
+                await query.answer("🔒 Chỉ Owner hoặc Leader mới xem được!", show_alert=True)
         elif data == "menu:leader":
-            if self.is_leader(uid):
+            if self.can_approve(uid):
                 await self._send_leader_report(update, True)
             else:
-                await query.answer("Chỉ dành cho Leader!", show_alert=True)
+                await query.answer("🔒 Chỉ dành cho Owner / Leader!", show_alert=True)
+        elif data == "menu:members":
+            if self.can_approve(uid):
+                await self._send_members_list(update, True)
+            else:
+                await query.answer("🔒 Chỉ dành cho Owner / Leader!", show_alert=True)
+        elif data == "menu:logs":
+            if self.is_owner(uid):
+                await self._send_interaction_logs(update, True)
+            else:
+                await query.answer("🔒 Chỉ dành cho Owner (Chủ Bot)!", show_alert=True)
         elif data.startswith("reg:"):
             d = date.fromisoformat(data.split(":", 1)[1])
             res = self.service.register_leave(d, uid, full_name, username=username)
+            if res.ok and res.record_id is not None:
+                full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+                await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
+            else:
+                kb = InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("📝 Đăng ký ngày khác", callback_data="menu:register")],
+                        [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
+                    ]
+                )
+                await self._reply_or_edit(update, res.message, kb, True)
+        elif data.startswith("approve:") or data.startswith("reject:"):
+            if not self.can_approve(uid):
+                await query.answer("🔒 Chỉ Owner hoặc Leader mới có quyền duyệt / từ chối đơn!", show_alert=True)
+                return
+            approve = data.startswith("approve:")
+            rec_id = int(data.split(":", 1)[1])
+            res = self.service.review_leave(rec_id, approve=approve, reviewer_id=uid, reviewer_name=member.display_name)
             kb = InlineKeyboardMarkup(
                 [
-                    [InlineKeyboardButton("📝 Đăng ký ngày khác", callback_data="menu:register")],
+                    [InlineKeyboardButton("⏳ Xem đơn chờ duyệt khác", callback_data="menu:pending")],
                     [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
                 ]
             )
@@ -468,6 +810,12 @@ class LeaveTelegramBot:
         app.add_handler(CommandHandler("tracuu", self.cmd_lookup))
         app.add_handler(CommandHandler("huy", self.cmd_cancel))
         app.add_handler(CommandHandler("lichcuatoi", self.cmd_my_leaves))
+        app.add_handler(CommandHandler("dsleader", self.cmd_list_leaders))
+        app.add_handler(CommandHandler("setleader", self.cmd_set_leader))
+        app.add_handler(CommandHandler("unsetleader", self.cmd_unset_leader))
+        app.add_handler(CommandHandler("xemuser", self.cmd_view_user))
+        app.add_handler(CommandHandler("tuongtac", self.cmd_interactions))
+        app.add_handler(CommandHandler("choduyet", self.cmd_pending))
         app.add_handler(CommandHandler("baocao", self.cmd_leader_report))
         app.add_handler(CommandHandler("themle", self.cmd_add_holiday))
         app.add_handler(CommandHandler("xoale", self.cmd_remove_holiday))
@@ -475,6 +823,8 @@ class LeaveTelegramBot:
         app.add_handler(CommandHandler("datten", self.cmd_leader_set_name))
         app.add_handler(CommandHandler("danhsachnv", self.cmd_leader_members))
         app.add_handler(CallbackQueryHandler(self.on_callback))
+        # Block any non-command private DM messages
+        app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, self.on_private_message))
         return app
 
 
@@ -492,7 +842,11 @@ def main() -> None:
     )
     bot = LeaveTelegramBot(cfg, service)
     app = bot.build_app()
-    logger.info("Bot Đăng Ký Nghỉ Phép đang khởi chạy (max_slots=%d)...", cfg.max_slots_restricted)
+    logger.info(
+        "Bot Đăng Ký Nghỉ Phép đang khởi chạy (group-only, max_slots=%d, min_advance=%dd)...",
+        cfg.max_slots_restricted,
+        cfg.min_advance_days,
+    )
     app.run_polling(drop_pending_updates=True)
 
 

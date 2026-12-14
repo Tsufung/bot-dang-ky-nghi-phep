@@ -1,5 +1,11 @@
 # CHANGELOG — BotDangKyNghiPhep
 
+## [1.3.0] - 2026-12-14
+### Added
+- **Chế độ chỉ hoạt động trong Group (Group-Only):** Chặn toàn bộ tương tác chat riêng (`private`).
+- **Quy trình Duyệt đơn (`PENDING` → Leader `✅ Duyệt` / `❌ Từ chối`):** Gửi thông báo tag Leader kèm nút duyệt trực tiếp; từ chối tự động mở lại suất nghỉ.
+- **Phân quyền 3 cấp (`OWNER` / `LEADER` / `MEMBER`):** Thêm lệnh `/setleader`, `/unsetleader`, `/dsleader`, `/xemuser`, `/tuongtac`, `/choduyet` và bảng `interaction_logs`.
+
 ## [1.2.0] - 2026-12-14
 ### Added
 - Bổ sung bảng `members` lưu định danh vĩnh viễn theo **Telegram User ID**, hiển thị `ID` trong mọi xác nhận/tra cứu/báo cáo Leader để chống đăng ký hộ hoặc mạo danh.

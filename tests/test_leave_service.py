@@ -100,6 +100,47 @@ class TestLeaveService(unittest.TestCase):
         self.assertEqual(st.booked[0].user_id, 777)
         self.assertEqual(st.booked[0].full_name, "Nguyễn Văn Chính Chủ")
 
+    def test_leader_approval_and_rejection_frees_slot(self) -> None:
+        fri = date(2026, 12, 18)
+        r1 = self.svc.register_leave(fri, 101, "Kỹ thuật A", today_override=self.ref_today)
+        r2 = self.svc.register_leave(fri, 102, "Kỹ thuật B", today_override=self.ref_today)
+        self.assertTrue(r1.ok and r2.ok)
+        self.assertEqual(r1.record.status, "PENDING")
+        # Both slots currently occupied -> 3rd blocked
+        self.assertFalse(self.svc.register_leave(fri, 103, "Kỹ thuật C", today_override=self.ref_today).ok)
+
+        # Leader approves r1 and rejects r2 -> slot frees up for r3!
+        app_res = self.svc.review_leave(r1.record_id, approve=True, reviewer_id=900, reviewer_name="Leader Tú")
+        self.assertTrue(app_res.ok)
+        self.assertEqual(app_res.record.status, "APPROVED")
+
+        rej_res = self.svc.review_leave(r2.record_id, approve=False, reviewer_id=900, reviewer_name="Leader Tú")
+        self.assertTrue(rej_res.ok)
+        self.assertEqual(rej_res.record.status, "REJECTED")
+
+        # Now Kỹ thuật C can take the freed slot!
+        r3 = self.svc.register_leave(fri, 103, "Kỹ thuật C", today_override=self.ref_today)
+        self.assertTrue(r3.ok)
+
+    def test_rbac_roles_and_interaction_logs(self) -> None:
+        self.svc.log_interaction(500, "Kỹ thuật X", "ktx", -100123, "supergroup", "/dangky 18/12/2026")
+        self.svc.log_interaction(500, "Kỹ thuật X", "ktx", 500, "private", "private_dm_blocked")
+
+        # Default role = MEMBER; promote to LEADER -> verify -> demote
+        self.assertEqual(self.svc.get_effective_role(500, {999}, set()), "MEMBER")
+        self.assertEqual(self.svc.get_effective_role(999, {999}, set()), "OWNER")
+        self.assertTrue(self.svc.set_member_role(500, "LEADER").ok)
+        self.assertEqual(self.svc.get_effective_role(500, {999}, set()), "LEADER")
+        leaders = self.svc.list_leaders({999}, set())
+        self.assertEqual([x[0] for x in leaders], [999, 500])
+
+        detail = self.svc.get_member_detail(500)
+        self.assertIsNotNone(detail)
+        self.assertEqual(detail.profile.interaction_count, 2)
+        logs = self.svc.get_recent_interactions(limit=10)
+        self.assertEqual(len(logs), 2)
+        self.assertEqual(logs[0].chat_type, "private")
+
     def test_duplicate_and_past_date_rejected(self) -> None:
         fri = date(2026, 12, 18)
         self.assertTrue(self.svc.register_leave(fri, 501, "Tùng", today_override=self.ref_today).ok)
