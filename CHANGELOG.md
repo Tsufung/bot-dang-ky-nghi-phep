@@ -1,5 +1,10 @@
 # CHANGELOG — BotDangKyNghiPhep
 
+## [1.2.0] - 2026-12-14
+### Added
+- Bổ sung bảng `members` lưu định danh vĩnh viễn theo **Telegram User ID**, hiển thị `ID` trong mọi xác nhận/tra cứu/báo cáo Leader để chống đăng ký hộ hoặc mạo danh.
+- Thêm lệnh Leader `/danhsachnv` và `/datten <user_id> <Tên chính thức>`.
+
 ## [1.1.0] - 2026-12-14
 ### Added
 - Bổ sung điều kiện đăng ký sớm tối thiểu **3 ngày** (`MIN_ADVANCE_DAYS=3`): chặn đăng ký trong ngày, cách 1 ngày hoặc 2 ngày; tự động lọc danh sách ngày hợp lệ trong menu chọn nhanh và bổ sung Unit Test kiểm chứng.

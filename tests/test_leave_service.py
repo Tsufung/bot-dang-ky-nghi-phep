@@ -87,6 +87,19 @@ class TestLeaveService(unittest.TestCase):
         res_ok = self.svc.register_leave(ok_day, 601, "Huy", today_override=self.ref_today)
         self.assertTrue(res_ok.ok)
 
+    def test_member_id_identity_and_official_name_binding(self) -> None:
+        fri = date(2026, 12, 18)
+        self.svc.sync_member(777, "FakeName", "user777")
+        self.svc.set_member_official_name(777, "Nguyễn Văn Chính Chủ")
+        # Even if Telegram display name changes, registration binds permanent user_id + official name!
+        res = self.svc.register_leave(fri, 777, "Đổi Tên Mạo Danh", username="user777", today_override=self.ref_today)
+        self.assertTrue(res.ok)
+        self.assertIn("Nguyễn Văn Chính Chủ", res.message)
+        self.assertIn("777", res.message)
+        st = self.svc.get_day_status(fri)
+        self.assertEqual(st.booked[0].user_id, 777)
+        self.assertEqual(st.booked[0].full_name, "Nguyễn Văn Chính Chủ")
+
     def test_duplicate_and_past_date_rejected(self) -> None:
         fri = date(2026, 12, 18)
         self.assertTrue(self.svc.register_leave(fri, 501, "Tùng", today_override=self.ref_today).ok)

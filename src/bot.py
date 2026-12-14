@@ -54,7 +54,9 @@ def _format_day_detail(st: DaySlotStatus) -> str:
     for idx, rec in enumerate(st.booked, start=1):
         u_tag = f" (@{html.escape(rec.username)})" if rec.username else ""
         r_tag = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
-        lines.append(f"  {idx}. <b>{html.escape(rec.full_name)}</b>{u_tag}{r_tag} [#{rec.id}]")
+        lines.append(
+            f"  {idx}. <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>]{r_tag} [#{rec.id}]"
+        )
     return "\n".join(lines)
 
 
@@ -92,6 +94,7 @@ class LeaveTelegramBot:
             f"<b>{self.config.max_slots_restricted} suất nghỉ/ngày</b>.\n"
             f"• Yêu cầu đăng ký sớm tối thiểu <b>{self.config.min_advance_days} ngày</b> trước ngày nghỉ "
             f"(cách 1–2 ngày không thể đăng ký).\n"
+            f"• 🔒 <b>Định danh chính chủ bằng Telegram ID (<code>{user_id}</code>)</b>: Mỗi kỹ thuật tự dùng tài khoản cá nhân, không đăng ký hộ.\n"
             f"• Chọn nút bên dưới hoặc dùng lệnh nhanh:\n"
             f"  – <code>/dangky DD/MM/YYYY [lý do]</code> : Đăng ký nghỉ\n"
             f"  – <code>/tracuu DD/MM/YYYY</code> : Kiểm tra slot ngày cụ thể\n"
@@ -102,9 +105,10 @@ class LeaveTelegramBot:
 
     # ==================== COMMAND HANDLERS ====================
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        uid, full_name, _ = _display_name(update)
+        uid, full_name, username = _display_name(update)
+        member = self.service.sync_member(uid, full_name, username)
         await update.effective_message.reply_text(
-            self._welcome_text(full_name, uid),
+            self._welcome_text(member.display_name, uid),
             parse_mode=ParseMode.HTML,
             reply_markup=self._main_menu_kb(uid),
         )
@@ -236,6 +240,41 @@ class LeaveTelegramBot:
         res = self.service.cancel_leave_by_id(int(context.args[0]))
         await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
 
+    async def cmd_leader_set_name(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid, _, _ = _display_name(update)
+        if not self.is_leader(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Leader mới có quyền đặt tên chính thức theo ID.")
+            return
+        if len(context.args) < 2 or not context.args[0].isdigit():
+            await update.effective_message.reply_text(
+                "Cú pháp: <code>/datten TelegramUserID Tên chính thức</code>\nVí dụ: <code>/datten 123456789 Nguyễn Văn A</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+        target_uid = int(context.args[0])
+        official_name = " ".join(context.args[1:])
+        res = self.service.set_member_official_name(target_uid, official_name)
+        await update.effective_message.reply_text(res.message, parse_mode=ParseMode.HTML)
+
+    async def cmd_leader_members(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        uid, _, _ = _display_name(update)
+        if not self.is_leader(uid):
+            await update.effective_message.reply_text("🔒 Chỉ Leader mới có quyền xem danh sách nhân sự.")
+            return
+        members = self.service.list_members()
+        if not members:
+            await update.effective_message.reply_text("📋 Chưa có thành viên nào tương tác với bot.")
+            return
+        lines = [f"👥 <b>DANH SÁCH KỸ THUẬT ĐÃ ĐỊNH DANH ({len(members)} người):</b>\n"]
+        for idx, m in enumerate(members, start=1):
+            u_tag = f" (@{html.escape(m.username)})" if m.username else ""
+            lock_tag = " 🔒" if m.official_name else ""
+            lines.append(
+                f"  {idx}. <b>{html.escape(m.display_name)}</b>{lock_tag}{u_tag} — ID: <code>{m.user_id}</code>"
+            )
+        lines.append("\n<i>Khóa tên chính thức: <code>/datten UserID Tên chính thức</code></i>")
+        await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
+
     # ==================== INLINE UI VIEWS ====================
     async def _reply_or_edit(
         self, update: Update, text: str, reply_markup: InlineKeyboardMarkup, is_callback: bool
@@ -346,8 +385,11 @@ class LeaveTelegramBot:
                 st = self.service.get_day_status(d)
                 lines.append(f"\n📅 <b>{format_date_with_weekday(d)}</b> — {html.escape(st.restriction_label)} ({_slot_badge(st)})")
                 for rec in items:
+                    u_tag = f" (@{html.escape(rec.username)})" if rec.username else ""
                     reason = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
-                    lines.append(f"   • <b>{html.escape(rec.full_name)}</b>{reason} [#{rec.id}]")
+                    lines.append(
+                        f"   • <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>]{reason} [#{rec.id}]"
+                    )
 
         custom_holidays = self.service.list_custom_holidays(start)
         if custom_holidays:
@@ -356,7 +398,7 @@ class LeaveTelegramBot:
                 lines.append(f"   • {format_date_vi(hd)}: {html.escape(hname)}")
 
         lines.append(
-            "\n<i>Lệnh Leader: /themle DD/MM/YYYY Tên lễ • /xoale DD/MM/YYYY • /huyho MãĐơn</i>"
+            "\n<i>Lệnh Leader: /themle DD/MM/YYYY Tên lễ • /xoale DD/MM/YYYY • /huyho MãĐơn • /danhsachnv • /datten ID Tên</i>"
         )
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")]])
         await self._reply_or_edit(update, "\n".join(lines), kb, is_callback)
@@ -430,6 +472,8 @@ class LeaveTelegramBot:
         app.add_handler(CommandHandler("themle", self.cmd_add_holiday))
         app.add_handler(CommandHandler("xoale", self.cmd_remove_holiday))
         app.add_handler(CommandHandler("huyho", self.cmd_leader_cancel_id))
+        app.add_handler(CommandHandler("datten", self.cmd_leader_set_name))
+        app.add_handler(CommandHandler("danhsachnv", self.cmd_leader_members))
         app.add_handler(CallbackQueryHandler(self.on_callback))
         return app
 

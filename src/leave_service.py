@@ -17,6 +17,20 @@ from .holidays_vn import (
 
 
 @dataclass(frozen=True)
+class MemberProfile:
+    user_id: int
+    username: str
+    telegram_name: str
+    official_name: str
+    first_seen: str
+    last_seen: str
+
+    @property
+    def display_name(self) -> str:
+        return self.official_name or self.telegram_name or f"User {self.user_id}"
+
+
+@dataclass(frozen=True)
 class LeaveRecord:
     id: int
     leave_date: date
@@ -124,12 +138,101 @@ class LeaveService:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS members (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT NOT NULL DEFAULT '',
+                    telegram_name TEXT NOT NULL DEFAULT '',
+                    official_name TEXT NOT NULL DEFAULT '',
+                    first_seen TEXT NOT NULL,
+                    last_seen TEXT NOT NULL
+                )
+                """
+            )
 
     def today(self) -> date:
         return datetime.now(self.tz).date()
 
     def now_iso(self) -> str:
         return datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
+
+    # ==================== MEMBER IDENTITY (ANTI-PROXY) ====================
+    def _upsert_member(
+        self, conn: sqlite3.Connection, user_id: int, telegram_name: str, username: str
+    ) -> MemberProfile:
+        now = self.now_iso()
+        clean_tg_name = (telegram_name or "").strip() or f"User {user_id}"
+        clean_username = (username or "").strip()
+        conn.execute(
+            """
+            INSERT INTO members(user_id, username, telegram_name, official_name, first_seen, last_seen)
+            VALUES (?, ?, ?, '', ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                telegram_name = excluded.telegram_name,
+                last_seen = excluded.last_seen
+            """,
+            (user_id, clean_username, clean_tg_name, now, now),
+        )
+        row = conn.execute(
+            "SELECT user_id, username, telegram_name, official_name, first_seen, last_seen FROM members WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        return MemberProfile(
+            user_id=int(row["user_id"]),
+            username=str(row["username"] or ""),
+            telegram_name=str(row["telegram_name"] or ""),
+            official_name=str(row["official_name"] or ""),
+            first_seen=str(row["first_seen"]),
+            last_seen=str(row["last_seen"]),
+        )
+
+    def sync_member(self, user_id: int, telegram_name: str, username: str = "") -> MemberProfile:
+        with self._connect() as conn:
+            return self._upsert_member(conn, user_id, telegram_name, username)
+
+    def set_member_official_name(self, user_id: int, official_name: str) -> ActionResult:
+        clean = (official_name or "").strip()[:60]
+        if not clean:
+            return ActionResult(ok=False, message="⚠️ Tên chính thức không được để trống.")
+        now = self.now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO members(user_id, username, telegram_name, official_name, first_seen, last_seen)
+                VALUES (?, '', ?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    official_name = excluded.official_name,
+                    last_seen = excluded.last_seen
+                """,
+                (user_id, clean, clean, now, now),
+            )
+            conn.execute(
+                "UPDATE leave_requests SET full_name = ? WHERE user_id = ?",
+                (clean, user_id),
+            )
+        return ActionResult(
+            ok=True,
+            message=f"✅ Đã khóa tên chính thức cho ID <code>{user_id}</code>: <b>{clean}</b>.",
+        )
+
+    def list_members(self) -> list[MemberProfile]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT user_id, username, telegram_name, official_name, first_seen, last_seen FROM members ORDER BY last_seen DESC"
+            ).fetchall()
+        return [
+            MemberProfile(
+                user_id=int(r["user_id"]),
+                username=str(r["username"] or ""),
+                telegram_name=str(r["telegram_name"] or ""),
+                official_name=str(r["official_name"] or ""),
+                first_seen=str(r["first_seen"]),
+                last_seen=str(r["last_seen"]),
+            )
+            for r in rows
+        ]
 
     # ==================== HOLIDAY MANAGEMENT ====================
     def get_holiday_name(self, d: date, conn: sqlite3.Connection | None = None) -> str | None:
@@ -274,6 +377,8 @@ class LeaveService:
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
+                member = self._upsert_member(conn, user_id, clean_name, username)
+                verified_name = member.display_name
                 status = self._fetch_day_status(conn, d)
 
                 # 1. Check duplicate registration by same user
@@ -281,14 +386,14 @@ class LeaveService:
                     conn.execute("ROLLBACK")
                     return ActionResult(
                         ok=False,
-                        message=f"ℹ️ Bạn đã đăng ký nghỉ ngày <b>{format_date_with_weekday(d)}</b> rồi.",
+                        message=f"ℹ️ Tài khoản <b>{verified_name}</b> (ID: <code>{user_id}</code>) đã đăng ký nghỉ ngày <b>{format_date_with_weekday(d)}</b> rồi.",
                         status=status,
                     )
 
                 # 2. Enforce max 2 slots on Monday / Friday / Holidays
                 if status.is_full:
                     conn.execute("ROLLBACK")
-                    holders = ", ".join(rec.full_name for rec in status.booked)
+                    holders = ", ".join(f"{rec.full_name} (ID: {rec.user_id})" for rec in status.booked)
                     return ActionResult(
                         ok=False,
                         message=(
@@ -300,13 +405,13 @@ class LeaveService:
                         status=status,
                     )
 
-                # 3. Insert leave request
+                # 3. Insert leave request bound permanently to Telegram user_id
                 cur = conn.execute(
                     """
                     INSERT INTO leave_requests(leave_date, user_id, username, full_name, reason, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (d.isoformat(), user_id, username or "", clean_name, clean_reason, self.now_iso()),
+                    (d.isoformat(), user_id, username or "", verified_name, clean_reason, self.now_iso()),
                 )
                 record_id = int(cur.lastrowid)
                 updated_status = self._fetch_day_status(conn, d)
@@ -324,7 +429,7 @@ class LeaveService:
                         f"✅ <b>ĐĂNG KÝ NGHỈ THÀNH CÔNG!</b>\n"
                         f"📅 Ngày: <b>{format_date_with_weekday(d)}</b>\n"
                         f"🏷️ Loại ngày: {updated_status.restriction_label}\n"
-                        f"👤 Kỹ thuật: <b>{clean_name}</b>{reason_line}\n"
+                        f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}\n"
                         f"📊 Trạng thái ngày: <b>{slot_info}</b>"
                     ),
                     status=updated_status,
