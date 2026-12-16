@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import calendar
 import html
 import logging
+import re
 from datetime import date, timedelta
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -24,6 +26,19 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger("leave_bot")
+
+
+def _parse_time_hm(raw: str) -> str | None:
+    """Chấp nhận định dạng HH:MM, HHhMM hoặc HHh (ví dụ: 16:30, 16h30, 16h) -> chuẩn hóa HH:MM."""
+    s = (raw or "").strip().lower()
+    m = re.fullmatch(r"(\d{1,2})(?::|h)(\d{2})?", s)
+    if not m:
+        return None
+    hour = int(m.group(1))
+    minute = int(m.group(2)) if m.group(2) is not None else 0
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return f"{hour:02d}:{minute:02d}"
 
 
 def _display_name(update: Update) -> tuple[int, str, str]:
@@ -74,7 +89,7 @@ def _format_day_detail(st: DaySlotStatus) -> str:
         r_tag = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
         lines.append(
             f"  {idx}. <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>] "
-            f"[{format_leave_type(rec.leave_type)} • {_status_badge(rec.status)}]{r_tag} [#{rec.id}]"
+            f"[{format_leave_type(rec.leave_type, rec.early_time)} • {_status_badge(rec.status)}]{r_tag} [#{rec.id}]"
         )
     return "\n".join(lines)
 
@@ -122,10 +137,13 @@ class LeaveTelegramBot:
         rows = [
             [
                 InlineKeyboardButton("📝 Đăng ký nghỉ phép", callback_data="menu:register"),
-                InlineKeyboardButton("📅 Tra cứu slot nghỉ", callback_data="menu:lookup"),
+                InlineKeyboardButton("🏃 Xin phép về sớm", callback_data="menu:early"),
             ],
             [
+                InlineKeyboardButton("📅 Tra cứu slot nghỉ", callback_data="menu:lookup"),
                 InlineKeyboardButton("📋 Lịch nghỉ của tôi", callback_data="menu:mine"),
+            ],
+            [
                 InlineKeyboardButton("❌ Hủy đơn nghỉ", callback_data="menu:cancel"),
             ],
         ]
@@ -156,6 +174,7 @@ class LeaveTelegramBot:
         basic_cmds = (
             "• <b>Lệnh cơ bản:</b>\n"
             "  – <code>/dangky DD/MM/YYYY [lý do]</code> : Đăng ký nghỉ phép\n"
+            "  – <code>/vesom [DD/MM/YYYY] HH:MM [lý do]</code> : Đăng ký xin phép về sớm\n"
             "  – <code>/tracuu DD/MM/YYYY</code> : Tra cứu slot nghỉ\n"
             "  – <code>/lichcuatoi</code> : Xem lịch nghỉ của tôi\n"
             "  – <code>/huy DD/MM/YYYY</code> : Hủy đơn nghỉ của tôi\n"
@@ -178,8 +197,8 @@ class LeaveTelegramBot:
         return (
             f"Xin chào <b>{html.escape(full_name)}</b> ({_role_label(role)})!\n\n"
             f"📌 <b>Bot Đăng Ký & Duyệt Lịch Nghỉ Phép (Chỉ hoạt động trong Group)</b>\n"
-            f"• <b>Thứ 2, Thứ 6 & Ngày lễ:</b> Tối đa <b>{self.config.max_slots_restricted} suất/ngày</b>.\n"
-            f"• <b>Đăng ký sớm:</b> Tối thiểu <b>{self.config.min_advance_days} ngày</b> trước ngày nghỉ.\n"
+            f"• <b>Thứ 2, Thứ 6 & Ngày lễ:</b> Tối đa <b>{self.config.max_slots_restricted} suất/ngày</b>, phải đăng ký sớm tối thiểu <b>{self.config.min_advance_days} ngày</b>.\n"
+            f"• <b>Các ngày còn lại (Thứ 3, 4, 5...):</b> Đăng ký bình thường, <b>không ràng buộc trước {self.config.min_advance_days} ngày</b>.\n"
             f"• <b>Quy trình:</b> Kỹ thuật đăng ký → ⏳ Chờ duyệt → Leader bấm <b>✅ Duyệt</b> hoặc <b>❌ Từ chối</b>.\n"
             f"• 🔒 Định danh chính chủ theo Telegram ID (<code>{user_id}</code>).\n\n"
             f"{basic_cmds}"
@@ -453,6 +472,60 @@ class LeaveTelegramBot:
                 reply_markup=self._main_menu_kb(uid),
             )
 
+    async def cmd_early_leave(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Đăng ký xin phép về sớm: /vesom [DD/MM/YYYY] HH:MM [lý do] hoặc mở menu chọn nhanh."""
+        raw_arg = " ".join(context.args) if context.args else ""
+        if not await self._guard_group(update, f"/vesom {raw_arg}".strip()):
+            return
+        uid, full_name, username = _display_name(update)
+        if not context.args:
+            await self._send_early_date_picker(update, is_callback=False)
+            return
+
+        args = list(context.args)
+        first_date = parse_user_date(args[0])
+        if first_date is not None:
+            target_date = first_date
+            if len(args) < 2:
+                await self._send_early_time_picker(update, target_date, is_callback=False)
+                return
+            early_time = _parse_time_hm(args[1])
+            reason = " ".join(args[2:])
+        else:
+            target_date = self.service.today()
+            early_time = _parse_time_hm(args[0])
+            reason = " ".join(args[1:])
+
+        if not early_time:
+            await update.effective_message.reply_text(
+                "⚠️ Sai định dạng giờ về sớm.\n"
+                "• Hôm nay: <code>/vesom 16:30 Đón con</code> hoặc <code>/vesom 16h30 Khám bệnh</code>\n"
+                "• Ngày cụ thể: <code>/vesom 20/12/2026 16:00 Việc gia đình</code>",
+                parse_mode=ParseMode.HTML,
+            )
+            return
+
+        res = self.service.register_early_leave(
+            d=target_date,
+            early_time=early_time,
+            user_id=uid,
+            full_name=full_name,
+            username=username,
+            reason=reason,
+        )
+        if res.ok and res.record_id is not None:
+            await update.effective_message.reply_text(
+                f"{res.message}\n\n{self._leader_mentions_line()}",
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._approval_kb(res.record_id),
+            )
+        else:
+            await update.effective_message.reply_text(
+                res.message,
+                parse_mode=ParseMode.HTML,
+                reply_markup=self._main_menu_kb(uid),
+            )
+
     async def cmd_lookup(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         raw_arg = " ".join(context.args) if context.args else ""
         if not await self._guard_group(update, f"/tracuu {raw_arg}".strip()):
@@ -469,8 +542,10 @@ class LeaveTelegramBot:
             return
         st = self.service.get_day_status(d)
         kb_rows = []
-        min_date = self.service.today() + timedelta(days=self.config.min_advance_days)
-        if not st.is_full and d >= min_date:
+        today = self.service.today()
+        min_date = today + timedelta(days=self.config.min_advance_days)
+        can_register = not st.is_full and (d >= min_date if st.is_restricted else d >= today)
+        if can_register:
             kb_rows.append(
                 [InlineKeyboardButton(f"✅ Đăng ký nghỉ {format_date_vi(d)}", callback_data=f"askdur:{d.isoformat()}")]
             )
@@ -712,8 +787,8 @@ class LeaveTelegramBot:
     async def _send_leave_type_picker(self, update: Update, is_callback: bool) -> None:
         text = (
             "📝 <b>BƯỚC 1/3 — BẠN MUỐN ĐĂNG KÝ NGHỈ BAO LÂU?</b>\n"
-            f"<i>(Lưu ý: Thứ 2, Thứ 6 & Ngày lễ tối đa {self.config.max_slots_restricted} suất/ngày • "
-            f"Phải đăng ký sớm từ {self.config.min_advance_days} ngày trở lên)</i>"
+            f"<i>(Thứ 2, Thứ 6 & Ngày lễ: tối đa {self.config.max_slots_restricted} suất/ngày, đăng ký trước {self.config.min_advance_days} ngày • "
+            f"Thứ 3, 4, 5 & ngày thường: không ràng buộc 3 ngày)</i>"
         )
         kb = InlineKeyboardMarkup(
             [
@@ -721,9 +796,7 @@ class LeaveTelegramBot:
                     InlineKeyboardButton("🌅 Nửa ngày (Sáng)", callback_data="regtype:HALF_AM:1"),
                     InlineKeyboardButton("🌇 Nửa ngày (Chiều)", callback_data="regtype:HALF_PM:1"),
                 ],
-                [InlineKeyboardButton("📅 Nghỉ 1 ngày (Cả ngày)", callback_data="regtype:FULL:1")],
-                [InlineKeyboardButton("📆 Nghỉ nhiều ngày (2–5 ngày)", callback_data="regtype:MULTI:0")],
-                [InlineKeyboardButton("🏠 Quay lại Menu", callback_data="menu:home")],
+                [InlineKeyboardButton("📅 Chọn ngày trên lịch", callback_data="regtype:FULL:1")],
             ]
         )
         await self._reply_or_edit(update, text, kb, is_callback)
@@ -770,27 +843,90 @@ class LeaveTelegramBot:
         await self._reply_or_edit(update, text, kb, is_callback)
 
     async def _send_date_picker(
-        self, update: Update, leave_type: str, num_days: int, is_callback: bool
+        self,
+        update: Update,
+        leave_type: str,
+        num_days: int,
+        is_callback: bool,
+        year: int | None = None,
+        month: int | None = None,
+        start_iso: str = "",
     ) -> None:
-        min_date = self.service.today() + timedelta(days=self.config.min_advance_days)
-        days = self.service.get_upcoming_restricted_days(count=8, from_date=min_date)
-        rows = []
-        for st in days:
-            label = f"{format_date_with_weekday(st.target_date)} • {_slot_badge(st)}"
-            cb = (
-                f"view:{st.target_date.isoformat()}"
-                if st.is_full
-                else f"pickdate:{leave_type}:{num_days}:{st.target_date.isoformat()}"
+        today = self.service.today()
+        start_d = date.fromisoformat(start_iso) if start_iso else None
+        y = year or (start_d.year if start_d else today.year)
+        m = month or (start_d.month if start_d else today.month)
+
+        prev_y, prev_m = (y - 1, 12) if m == 1 else (y, m - 1)
+        next_y, next_m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+        rows: list[list[InlineKeyboardButton]] = []
+        if start_d is not None and leave_type == "FULL":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"✅ Xác nhận nghỉ 1 ngày ({format_date_vi(start_d)})",
+                        callback_data=f"confirm1:{start_d.isoformat()}",
+                    )
+                ]
             )
-            rows.append([InlineKeyboardButton(label, callback_data=cb)])
+
+        rows.append(
+            [
+                InlineKeyboardButton("◀️", callback_data=f"cal:{leave_type}:{num_days}:{prev_y}:{prev_m}:{start_iso}"),
+                InlineKeyboardButton(f"📅 Tháng {m:02d}/{y}", callback_data="noop"),
+                InlineKeyboardButton("▶️", callback_data=f"cal:{leave_type}:{num_days}:{next_y}:{next_m}:{start_iso}"),
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(wd, callback_data="noop")
+                for wd in ("T2", "T3", "T4", "T5", "T6", "T7", "CN")
+            ]
+        )
+
+        for week in calendar.monthcalendar(y, m):
+            week_row: list[InlineKeyboardButton] = []
+            for day in week:
+                if day == 0:
+                    week_row.append(InlineKeyboardButton(" ", callback_data="noop"))
+                    continue
+                d = date(y, m, day)
+                if d < today:
+                    week_row.append(InlineKeyboardButton("·", callback_data="noop"))
+                    continue
+                st = self.service.get_day_status(d)
+                days_ahead = (d - today).days
+                if start_d is not None and d == start_d:
+                    btn_label = f"✅{day}"
+                elif st.is_full:
+                    btn_label = f"{day}🔴"
+                elif st.is_restricted and days_ahead < self.config.min_advance_days:
+                    btn_label = f"{day}⏳"
+                else:
+                    btn_label = str(day)
+                cb = (
+                    f"rangeend:{start_iso}:{d.isoformat()}"
+                    if (leave_type == "FULL" and start_iso)
+                    else f"pickdate:{leave_type}:{num_days}:{d.isoformat()}"
+                )
+                week_row.append(InlineKeyboardButton(btn_label, callback_data=cb))
+            rows.append(week_row)
+
         rows.append([InlineKeyboardButton("⬅️ Chọn lại hình thức", callback_data="menu:register")])
 
-        kind_txt = f"Nghỉ {num_days} ngày liên tiếp" if num_days > 1 else format_leave_type(leave_type)
-        text = (
-            f"📅 <b>BƯỚC 2/3 — CHỌN NGÀY BẮT ĐẦU ({kind_txt})</b>\n"
-            f"<i>(Các ngày Thứ 2 / Thứ 6 / Lễ hợp lệ từ {format_date_vi(min_date)}. "
-            "Nếu muốn chọn Thứ 3/4/5, gõ: <code>/dangky DD/MM/YYYY [sang|chieu] Lý do</code>)</i>"
-        )
+        if leave_type == "FULL" and start_d is not None:
+            text = (
+                f"📅 <b>BƯỚC 2/3 — ĐÃ CHỌN NGÀY BẮT ĐẦU: {format_date_with_weekday(start_d)}</b>\n"
+                f"<i>• Bấm <b>✅ Xác nhận nghỉ 1 ngày</b> ở trên, HOẶC bấm thêm <b>ngày kết thúc</b> trên lịch để chọn nghỉ nhiều ngày liên tiếp.</i>"
+            )
+        else:
+            kind_txt = format_leave_type(leave_type) if leave_type != "FULL" else "Chọn ngày trên lịch"
+            text = (
+                f"📅 <b>BƯỚC 2/3 — CHỌN NGÀY TRÊN LỊCH ({kind_txt})</b>\n"
+                f"<i>• Thứ 2, Thứ 6 & Ngày lễ: cần đăng ký trước {self.config.min_advance_days} ngày (⏳ = chưa đủ 3 ngày, 🔴 = đủ suất).\n"
+                f"• Thứ 3, 4, 5 & ngày thường: chọn nghỉ ngay không cần trước {self.config.min_advance_days} ngày.</i>"
+            )
         await self._reply_or_edit(update, text, InlineKeyboardMarkup(rows), is_callback)
 
     async def _send_reason_picker(
@@ -815,6 +951,76 @@ class LeaveTelegramBot:
                 ],
                 [InlineKeyboardButton("✅ Gửi ngay (Không ghi lý do)", callback_data=f"submit:{leave_type}:{num_days}:{iso}:r0")],
                 [InlineKeyboardButton("⬅️ Chọn lại ngày", callback_data=f"regtype:{leave_type}:{num_days}")],
+            ]
+        )
+        await self._reply_or_edit(update, text, kb, is_callback)
+
+    async def _send_early_date_picker(self, update: Update, is_callback: bool) -> None:
+        today = self.service.today()
+        d0 = today
+        d1 = today + timedelta(days=1)
+        d2 = today + timedelta(days=2)
+        text = (
+            "🏃 <b>XIN PHÉP VỀ SỚM — BƯỚC 1/3: CHỌN NGÀY</b>\n"
+            "<i>(Không yêu cầu đăng ký trước 3 ngày và không chiếm suất nghỉ phép. "
+            "Hoặc gõ nhanh: <code>/vesom 16:30 Lý do</code>)</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton(f"📅 Hôm nay ({format_date_with_weekday(d0)})", callback_data=f"earlydate:{d0.isoformat()}")],
+                [InlineKeyboardButton(f"📅 Ngày mai ({format_date_with_weekday(d1)})", callback_data=f"earlydate:{d1.isoformat()}")],
+                [InlineKeyboardButton(f"📅 Ngày kia ({format_date_with_weekday(d2)})", callback_data=f"earlydate:{d2.isoformat()}")],
+                [InlineKeyboardButton("🏠 Quay lại Menu", callback_data="menu:home")],
+            ]
+        )
+        await self._reply_or_edit(update, text, kb, is_callback)
+
+    async def _send_early_time_picker(
+        self, update: Update, target_date: date, is_callback: bool
+    ) -> None:
+        iso = target_date.isoformat()
+        text = (
+            f"🏃 <b>XIN PHÉP VỀ SỚM — BƯỚC 2/3: CHỌN GIỜ VỀ</b>\n"
+            f"📅 Ngày: <b>{format_date_with_weekday(target_date)}</b>\n"
+            f"<i>(Hoặc gõ giờ bất kỳ: <code>/vesom {format_date_vi(target_date)} 15:45 Lý do</code>)</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🕒 15:30", callback_data=f"earlytime:{iso}:1530"),
+                    InlineKeyboardButton("🕓 16:00", callback_data=f"earlytime:{iso}:1600"),
+                ],
+                [
+                    InlineKeyboardButton("🕟 16:30", callback_data=f"earlytime:{iso}:1630"),
+                    InlineKeyboardButton("🕔 17:00", callback_data=f"earlytime:{iso}:1700"),
+                ],
+                [InlineKeyboardButton("⬅️ Chọn lại ngày", callback_data="menu:early")],
+            ]
+        )
+        await self._reply_or_edit(update, text, kb, is_callback)
+
+    async def _send_early_reason_picker(
+        self, update: Update, target_date: date, hhmm_code: str, is_callback: bool
+    ) -> None:
+        iso = target_date.isoformat()
+        hhmm_display = f"{hhmm_code[:2]}:{hhmm_code[2:]}"
+        text = (
+            f"🏃 <b>XIN PHÉP VỀ SỚM — BƯỚC 3/3: CHỌN LÝ DO</b>\n"
+            f"📅 Ngày: <b>{format_date_with_weekday(target_date)}</b> • Giờ về: <b>{hhmm_display}</b>\n\n"
+            f"<i>Chọn nhanh lý do bên dưới để gửi đơn cho Leader duyệt ngay:</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton("🏠 Việc gia đình", callback_data=f"earlysubmit:{iso}:{hhmm_code}:r1"),
+                    InlineKeyboardButton("🏥 Khám bệnh / Sức khỏe", callback_data=f"earlysubmit:{iso}:{hhmm_code}:r2"),
+                ],
+                [
+                    InlineKeyboardButton("👶 Đón con / Việc nhà", callback_data=f"earlysubmit:{iso}:{hhmm_code}:r3"),
+                    InlineKeyboardButton("📌 Việc cá nhân", callback_data=f"earlysubmit:{iso}:{hhmm_code}:r4"),
+                ],
+                [InlineKeyboardButton("✅ Gửi ngay (Không ghi lý do)", callback_data=f"earlysubmit:{iso}:{hhmm_code}:r0")],
+                [InlineKeyboardButton("⬅️ Chọn lại giờ", callback_data=f"earlydate:{iso}")],
             ]
         )
         await self._reply_or_edit(update, text, kb, is_callback)
@@ -852,7 +1058,7 @@ class LeaveTelegramBot:
                 r_txt = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
                 lines.append(
                     f"• <b>{format_date_with_weekday(rec.leave_date)}</b> "
-                    f"[{format_leave_type(rec.leave_type)} • {_status_badge(rec.status)}]{r_txt} [#{rec.id}]"
+                    f"[{format_leave_type(rec.leave_type, rec.early_time)} • {_status_badge(rec.status)}]{r_txt} [#{rec.id}]"
                 )
             text = "\n".join(lines)
         kb = InlineKeyboardMarkup(
@@ -894,7 +1100,7 @@ class LeaveTelegramBot:
             for rec in pending[:10]:
                 reason = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
                 lines.append(
-                    f"• <b>#{rec.id}</b> | <b>{format_date_with_weekday(rec.leave_date)}</b> ({format_leave_type(rec.leave_type)})\n"
+                    f"• <b>#{rec.id}</b> | <b>{format_date_with_weekday(rec.leave_date)}</b> ({format_leave_type(rec.leave_type, rec.early_time)})\n"
                     f"   👤 <b>{html.escape(rec.full_name)}</b> [ID: <code>{rec.user_id}</code>]{reason}"
                 )
                 rows.append(
@@ -929,7 +1135,7 @@ class LeaveTelegramBot:
                     reason = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
                     lines.append(
                         f"   • <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>] "
-                        f"[{_status_badge(rec.status)}]{reason} [#{rec.id}]"
+                        f"[{format_leave_type(rec.leave_type, rec.early_time)} • {_status_badge(rec.status)}]{reason} [#{rec.id}]"
                     )
 
         custom_holidays = self.service.list_custom_holidays(start)
@@ -987,14 +1193,108 @@ class LeaveTelegramBot:
         data = query.data
         if not await self._guard_group(update, f"btn:{data}"):
             return
-        await query.answer()
         uid, full_name, username = _display_name(update)
         member = self.service.sync_member(uid, full_name, username)
+
+        if data == "noop":
+            await query.answer()
+            return
+        if data.startswith("pickdate:"):
+            _, ltype, ndays_s, iso = data.split(":", 3)
+            d = date.fromisoformat(iso)
+            ok, err_msg = self.service.validate_leave_selection(d, int(ndays_s), uid)
+            if not ok:
+                await query.answer(f"⚠️ {err_msg}", show_alert=True)
+                return
+            await query.answer()
+            if ltype == "FULL" and int(ndays_s) == 1:
+                await self._send_date_picker(update, "FULL", 1, True, year=d.year, month=d.month, start_iso=iso)
+            else:
+                await self._send_reason_picker(update, ltype, int(ndays_s), d, True)
+            return
+        if data.startswith("rangeend:"):
+            _, start_iso, end_iso = data.split(":", 2)
+            d1 = date.fromisoformat(start_iso)
+            d2 = date.fromisoformat(end_iso)
+            if d2 < d1:
+                ok, err_msg = self.service.validate_leave_selection(d2, 1, uid)
+                if not ok:
+                    await query.answer(f"⚠️ {err_msg}", show_alert=True)
+                    return
+                await query.answer()
+                await self._send_date_picker(update, "FULL", 1, True, year=d2.year, month=d2.month, start_iso=end_iso)
+                return
+            num_days = (d2 - d1).days + 1
+            if num_days > 14:
+                await query.answer("⚠️ Tối đa 14 ngày liên tiếp!", show_alert=True)
+                return
+            ok, err_msg = self.service.validate_leave_selection(d1, num_days, uid)
+            if not ok:
+                await query.answer(f"⚠️ {err_msg}", show_alert=True)
+                return
+            await query.answer()
+            await self._send_reason_picker(update, "FULL", num_days, d1, True)
+            return
+        if data.startswith("confirm1:"):
+            iso = data.split(":", 1)[1]
+            d = date.fromisoformat(iso)
+            ok, err_msg = self.service.validate_leave_selection(d, 1, uid)
+            if not ok:
+                await query.answer(f"⚠️ {err_msg}", show_alert=True)
+                return
+            await query.answer()
+            await self._send_reason_picker(update, "FULL", 1, d, True)
+            return
+
+        await query.answer()
 
         if data == "menu:home":
             await self._reply_or_edit(update, self._welcome_text(member.display_name, uid), self._main_menu_kb(uid), True)
         elif data == "menu:register":
             await self._send_leave_type_picker(update, True)
+        elif data.startswith("cal:"):
+            parts = data.split(":")
+            ltype, ndays_s, y_s, m_s = parts[1], parts[2], parts[3], parts[4]
+            s_iso = parts[5] if len(parts) > 5 else ""
+            await self._send_date_picker(update, ltype, int(ndays_s), True, year=int(y_s), month=int(m_s), start_iso=s_iso)
+        elif data == "menu:early":
+            await self._send_early_date_picker(update, True)
+        elif data.startswith("earlydate:"):
+            d = date.fromisoformat(data.split(":", 1)[1])
+            await self._send_early_time_picker(update, d, True)
+        elif data.startswith("earlytime:"):
+            _, iso, hhmm_code = data.split(":", 2)
+            await self._send_early_reason_picker(update, date.fromisoformat(iso), hhmm_code, True)
+        elif data.startswith("earlysubmit:"):
+            _, iso, hhmm_code, rcode = data.split(":", 3)
+            early_reason_map = {
+                "r0": "",
+                "r1": "Việc gia đình",
+                "r2": "Khám bệnh / Sức khỏe",
+                "r3": "Đón con / Việc nhà",
+                "r4": "Việc cá nhân",
+            }
+            d = date.fromisoformat(iso)
+            hhmm = f"{hhmm_code[:2]}:{hhmm_code[2:]}"
+            res = self.service.register_early_leave(
+                d=d,
+                early_time=hhmm,
+                user_id=uid,
+                full_name=full_name,
+                username=username,
+                reason=early_reason_map.get(rcode, ""),
+            )
+            if res.ok and res.record_id is not None:
+                full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+                await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
+            else:
+                kb = InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("🏃 Chọn ngày/giờ khác", callback_data="menu:early")],
+                        [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
+                    ]
+                )
+                await self._reply_or_edit(update, res.message, kb, True)
         elif data.startswith("regtype:"):
             parts = data.split(":")
             ltype = parts[1]
@@ -1006,9 +1306,6 @@ class LeaveTelegramBot:
         elif data.startswith("askdur:"):
             d = date.fromisoformat(data.split(":", 1)[1])
             await self._send_duration_for_date_picker(update, d, True)
-        elif data.startswith("pickdate:"):
-            _, ltype, ndays_s, iso = data.split(":", 3)
-            await self._send_reason_picker(update, ltype, int(ndays_s), date.fromisoformat(iso), True)
         elif data.startswith("submit:"):
             _, ltype, ndays_s, iso, rcode = data.split(":", 4)
             reason_map = {
@@ -1097,8 +1394,10 @@ class LeaveTelegramBot:
             d = date.fromisoformat(data.split(":", 1)[1])
             st = self.service.get_day_status(d)
             rows = []
-            min_date = self.service.today() + timedelta(days=self.config.min_advance_days)
-            if not st.is_full and d >= min_date:
+            today = self.service.today()
+            min_date = today + timedelta(days=self.config.min_advance_days)
+            can_register = not st.is_full and (d >= min_date if st.is_restricted else d >= today)
+            if can_register:
                 rows.append(
                     [InlineKeyboardButton(f"✅ Đăng ký nghỉ {format_date_vi(d)}", callback_data=f"askdur:{d.isoformat()}")]
                 )
@@ -1122,6 +1421,7 @@ class LeaveTelegramBot:
             [
                 BotCommand("start", "Mở menu chính"),
                 BotCommand("dangky", "Đăng ký nghỉ phép"),
+                BotCommand("vesom", "Đăng ký xin phép về sớm"),
                 BotCommand("tracuu", "Tra cứu slot nghỉ"),
                 BotCommand("lichcuatoi", "Xem lịch nghỉ của tôi"),
                 BotCommand("huy", "Hủy đơn nghỉ của tôi"),
@@ -1139,6 +1439,7 @@ class LeaveTelegramBot:
         app.add_handler(CommandHandler("blockdm", self.cmd_block_dm))
         app.add_handler(CommandHandler("dsdm", self.cmd_list_dm))
         app.add_handler(CommandHandler("dangky", self.cmd_register))
+        app.add_handler(CommandHandler("vesom", self.cmd_early_leave))
         app.add_handler(CommandHandler("tracuu", self.cmd_lookup))
         app.add_handler(CommandHandler("huy", self.cmd_cancel))
         app.add_handler(CommandHandler("lichcuatoi", self.cmd_my_leaves))

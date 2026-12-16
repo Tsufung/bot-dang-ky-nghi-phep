@@ -75,17 +75,34 @@ class TestLeaveService(unittest.TestCase):
         self.assertEqual(st.used_slots, 4)
 
     def test_min_three_days_advance_registration_enforced(self) -> None:
-        # ref_today = 2026-12-14 -> +0 (14/12), +1 (15/12), +2 (16/12) MUST be rejected!
-        for offset in (0, 1, 2):
-            too_close = date(2026, 12, 14 + offset)
-            res = self.svc.register_leave(too_close, 601, "Huy", today_override=self.ref_today)
-            self.assertFalse(res.ok, f"Offset +{offset} days should be rejected")
-            self.assertIn("ít nhất <b>3 ngày</b>", res.message)
+        # ref_today = 2026-12-14 (Monday):
+        # - Same-day Monday (restricted, +0 days) MUST be rejected!
+        res_mon = self.svc.register_leave(self.ref_today, 601, "Huy", today_override=self.ref_today)
+        self.assertFalse(res_mon.ok)
+        self.assertIn("ít nhất <b>3 ngày</b>", res_mon.message)
 
-        # +3 days (17/12) MUST be accepted!
-        ok_day = date(2026, 12, 17)
-        res_ok = self.svc.register_leave(ok_day, 601, "Huy", today_override=self.ref_today)
-        self.assertTrue(res_ok.ok)
+        # - Tuesday (+1) and Wednesday (+2) are regular midweek days -> MUST be allowed without 3-day rule!
+        tue = date(2026, 12, 15)
+        wed = date(2026, 12, 16)
+        self.assertTrue(self.svc.register_leave(tue, 601, "Huy", today_override=self.ref_today).ok)
+        self.assertTrue(self.svc.register_leave(wed, 601, "Huy", today_override=self.ref_today).ok)
+
+        # - Friday 2026-12-18 when ref_today is Wed 2026-12-16 (+2 days) -> restricted -> MUST be rejected!
+        fri = date(2026, 12, 18)
+        res_fri_late = self.svc.register_leave(fri, 602, "Lan", today_override=wed)
+        self.assertFalse(res_fri_late.ok)
+        self.assertIn("ít nhất <b>3 ngày</b>", res_fri_late.message)
+
+        # - Multi-day Thu 17/12 + Fri 18/12 when ref_today is Wed 16/12 -> Fri is +2 days -> MUST be rejected!
+        res_range_late = self.svc.register_leave_range(date(2026, 12, 17), 2, 602, "Lan", today_override=wed)
+        self.assertFalse(res_range_late.ok)
+        ok_sel, err_sel = self.svc.validate_leave_selection(date(2026, 12, 17), 2, 602, today_override=wed)
+        self.assertFalse(ok_sel)
+        self.assertIn("3 ngày", err_sel)
+
+        # - Friday 2026-12-18 when ref_today is Tue 2026-12-15 (+3 days) -> MUST be accepted!
+        res_fri_ok = self.svc.register_leave(fri, 602, "Lan", today_override=tue)
+        self.assertTrue(res_fri_ok.ok)
 
     def test_member_id_identity_and_official_name_binding(self) -> None:
         fri = date(2026, 12, 18)
@@ -198,6 +215,49 @@ class TestLeaveService(unittest.TestCase):
         past = date(2026, 12, 10)
         past_res = self.svc.register_leave(past, 501, "Tùng", today_override=self.ref_today)
         self.assertFalse(past_res.ok)
+
+    def test_early_leave_same_day_no_slot_cap_and_approval(self) -> None:
+        # Same-day early leave (Monday, ref_today = 2026-12-14) MUST be allowed despite 3-day rule
+        r_early = self.svc.register_early_leave(
+            self.ref_today,
+            "16:30",
+            701,
+            "Kỹ thuật Về Sớm",
+            reason="Đón con",
+            today_override=self.ref_today,
+        )
+        self.assertTrue(r_early.ok)
+        self.assertEqual(r_early.record.leave_type, "EARLY_LEAVE")
+        self.assertEqual(r_early.record.early_time, "16:30")
+        self.assertIn("XIN VỀ SỚM", r_early.message)
+
+        # Duplicate on same day rejected
+        dup = self.svc.register_early_leave(
+            self.ref_today, "17:00", 701, "Kỹ thuật Về Sớm", today_override=self.ref_today
+        )
+        self.assertFalse(dup.ok)
+
+        # Past date rejected
+        past = self.svc.register_early_leave(
+            date(2026, 12, 13), "16:00", 702, "Kỹ thuật Khác", today_override=self.ref_today
+        )
+        self.assertFalse(past.ok)
+
+        # Early leave does NOT consume restricted-day 2-slot cap (Friday 18/12)
+        fri = date(2026, 12, 18)
+        self.assertTrue(self.svc.register_leave(fri, 101, "KT A", today_override=self.ref_today).ok)
+        self.assertTrue(self.svc.register_leave(fri, 102, "KT B", today_override=self.ref_today).ok)
+        r_fri_early = self.svc.register_early_leave(
+            fri, "16:00", 103, "KT C", reason="Khám bệnh", today_override=self.ref_today
+        )
+        self.assertTrue(r_fri_early.ok)
+        self.assertEqual(self.svc.get_day_status(fri).used_slots, 2)
+
+        # Leader approves early leave
+        app = self.svc.review_leave(r_early.record_id, approve=True, reviewer_id=900, reviewer_name="Leader")
+        self.assertTrue(app.ok)
+        self.assertEqual(app.record.status, "APPROVED")
+        self.assertIn("ĐƠN XIN VỀ SỚM", app.message)
 
     def test_date_parser(self) -> None:
         self.assertEqual(parse_user_date("25/12/2026"), date(2026, 12, 25))

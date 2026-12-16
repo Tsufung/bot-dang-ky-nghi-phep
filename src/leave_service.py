@@ -20,11 +20,15 @@ LEAVE_TYPE_LABELS: dict[str, str] = {
     "FULL": "Cả ngày (1 ngày)",
     "HALF_AM": "Nửa ngày (Buổi sáng)",
     "HALF_PM": "Nửa ngày (Buổi chiều)",
+    "EARLY_LEAVE": "Xin về sớm",
 }
 
 
-def format_leave_type(leave_type: str) -> str:
-    return LEAVE_TYPE_LABELS.get(leave_type, "Cả ngày (1 ngày)")
+def format_leave_type(leave_type: str, early_time: str = "") -> str:
+    label = LEAVE_TYPE_LABELS.get(leave_type, "Cả ngày (1 ngày)")
+    if leave_type == "EARLY_LEAVE" and early_time:
+        return f"{label} ({early_time})"
+    return label
 
 
 @dataclass(frozen=True)
@@ -73,13 +77,14 @@ class LeaveRecord:
     username: str
     full_name: str
     reason: str
-    leave_type: str  # 'FULL' | 'HALF_AM' | 'HALF_PM'
+    leave_type: str  # 'FULL' | 'HALF_AM' | 'HALF_PM' | 'EARLY_LEAVE'
     batch_id: str
     status: str  # 'PENDING' | 'APPROVED' | 'REJECTED'
     reviewed_by: int | None
     reviewed_by_name: str
     reviewed_at: str
     created_at: str
+    early_time: str = ""
 
 
 @dataclass(frozen=True)
@@ -175,6 +180,7 @@ class LeaveService:
                 """
             )
             self._ensure_column(conn, "leave_requests", "leave_type", "TEXT NOT NULL DEFAULT 'FULL'")
+            self._ensure_column(conn, "leave_requests", "early_time", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "leave_requests", "batch_id", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(conn, "leave_requests", "status", "TEXT NOT NULL DEFAULT 'PENDING'")
             self._ensure_column(conn, "leave_requests", "reviewed_by", "INTEGER")
@@ -595,6 +601,7 @@ class LeaveService:
             full_name=str(row["full_name"]),
             reason=str(row["reason"] or ""),
             leave_type=str(row["leave_type"] or "FULL"),
+            early_time=str(row["early_time"] or ""),
             batch_id=str(row["batch_id"] or ""),
             status=str(row["status"] or "PENDING"),
             reviewed_by=int(row["reviewed_by"]) if row["reviewed_by"] is not None else None,
@@ -606,7 +613,7 @@ class LeaveService:
     def _select_leave_cols(self) -> str:
         return (
             "id, leave_date, user_id, username, full_name, reason, "
-            "leave_type, batch_id, status, reviewed_by, reviewed_by_name, reviewed_at, created_at"
+            "leave_type, early_time, batch_id, status, reviewed_by, reviewed_by_name, reviewed_at, created_at"
         )
 
     def _fetch_day_status(self, conn: sqlite3.Connection, d: date) -> DaySlotStatus:
@@ -615,7 +622,7 @@ class LeaveService:
             f"""
             SELECT {self._select_leave_cols()}
             FROM leave_requests
-            WHERE leave_date = ? AND status IN ('PENDING', 'APPROVED')
+            WHERE leave_date = ? AND status IN ('PENDING', 'APPROVED') AND leave_type != 'EARLY_LEAVE'
             ORDER BY id ASC
             """,
             (d.isoformat(),),
@@ -676,20 +683,6 @@ class LeaveService:
                 message=f"❌ Không thể đăng ký ngày trong quá khứ ({format_date_vi(start_date)}).",
             )
 
-        days_ahead = (start_date - ref_today).days
-        if days_ahead < self.min_advance_days:
-            earliest = ref_today + timedelta(days=self.min_advance_days)
-            return ActionResult(
-                ok=False,
-                message=(
-                    f"⏳ <b>CHƯA ĐỦ THỜI GIAN ĐĂNG KÝ SỚM!</b>\n"
-                    f"• Quy định: Phải đăng ký trước ít nhất <b>{self.min_advance_days} ngày</b> "
-                    f"(cách 1–2 ngày hoặc đăng ký trong ngày không được phép).\n"
-                    f"• Ngày bạn chọn: <b>{format_date_with_weekday(start_date)}</b> (chỉ còn {days_ahead} ngày).\n"
-                    f"• Ngày sớm nhất có thể đăng ký hôm nay: <b>{format_date_with_weekday(earliest)}</b>."
-                ),
-            )
-
         clean_type = leave_type if (num_days == 1 and leave_type in LEAVE_TYPE_LABELS) else "FULL"
         clean_name = (full_name or "").strip() or f"User {user_id}"
         clean_reason = (reason or "").strip()[:160]
@@ -704,6 +697,21 @@ class LeaveService:
                 # Validate ALL days in range atomically before inserting!
                 for d in target_dates:
                     st = self._fetch_day_status(conn, d)
+                    days_ahead = (d - ref_today).days
+                    if st.is_restricted and days_ahead < self.min_advance_days:
+                        conn.execute("ROLLBACK")
+                        earliest = ref_today + timedelta(days=self.min_advance_days)
+                        return ActionResult(
+                            ok=False,
+                            message=(
+                                f"⏳ <b>CHƯA ĐỦ THỜI GIAN ĐĂNG KÝ SỚM!</b>\n"
+                                f"• Quy định: <b>Thứ 2, Thứ 6 & Ngày lễ</b> phải đăng ký trước ít nhất <b>{self.min_advance_days} ngày</b> "
+                                f"(Thứ 3, Thứ 4, Thứ 5 và ngày thường không ràng buộc).\n"
+                                f"• Ngày bị vướng: <b>{format_date_with_weekday(d)}</b> — {st.restriction_label} (chỉ còn {days_ahead} ngày).\n"
+                                f"• Ngày sớm nhất có thể đăng ký cho Thứ 2/Thứ 6/Lễ hôm nay: <b>{format_date_with_weekday(earliest)}</b>."
+                            ),
+                            status=st,
+                        )
                     if any(rec.user_id == user_id for rec in st.booked):
                         conn.execute("ROLLBACK")
                         return ActionResult(
@@ -793,6 +801,127 @@ class LeaveService:
                 conn.execute("ROLLBACK")
                 raise
 
+    def validate_leave_selection(
+        self,
+        start_date: date,
+        num_days: int,
+        user_id: int,
+        today_override: date | None = None,
+    ) -> tuple[bool, str]:
+        """Kiểm tra nhanh điều kiện chọn ngày trên lịch trước khi sang bước chọn lý do."""
+        ref_today = today_override or self.today()
+        if start_date < ref_today:
+            return False, f"Không thể chọn ngày trong quá khứ ({format_date_vi(start_date)})."
+        target_dates = [start_date + timedelta(days=i) for i in range(max(1, num_days))]
+        with self._connect() as conn:
+            for d in target_dates:
+                st = self._fetch_day_status(conn, d)
+                days_ahead = (d - ref_today).days
+                if st.is_restricted and days_ahead < self.min_advance_days:
+                    return (
+                        False,
+                        f"Ngày {format_date_with_weekday(d)} ({st.restriction_label}) phải đăng ký trước ít nhất {self.min_advance_days} ngày (hiện chỉ còn {days_ahead} ngày)!",
+                    )
+                if any(rec.user_id == user_id for rec in st.booked):
+                    return False, f"Bạn đã có đơn nghỉ vào ngày {format_date_vi(d)} rồi!"
+                if st.is_full:
+                    return (
+                        False,
+                        f"Ngày {format_date_with_weekday(d)} đã đủ {st.used_slots}/{st.max_slots} suất nghỉ!",
+                    )
+        return True, ""
+
+    def register_early_leave(
+        self,
+        d: date,
+        early_time: str,
+        user_id: int,
+        full_name: str,
+        username: str = "",
+        reason: str = "",
+        today_override: date | None = None,
+    ) -> ActionResult:
+        """Đăng ký xin phép về sớm (cho phép đăng ký trong ngày, không tính vào giới hạn 2 suất nghỉ)."""
+        ref_today = today_override or self.today()
+        if d < ref_today:
+            return ActionResult(
+                ok=False,
+                message=f"❌ Không thể đăng ký xin về sớm cho ngày đã qua ({format_date_vi(d)}).",
+            )
+
+        clean_time = (early_time or "").strip()[:10]
+        if not clean_time:
+            return ActionResult(ok=False, message="⚠️ Vui lòng nhập giờ xin về sớm (ví dụ: 16:00).")
+
+        clean_name = (full_name or "").strip() or f"User {user_id}"
+        clean_reason = (reason or "").strip()[:160]
+
+        with self._connect() as conn:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                member = self._upsert_member(conn, user_id, clean_name, username)
+                verified_name = member.display_name
+
+                existing = conn.execute(
+                    f"""
+                    SELECT {self._select_leave_cols()}
+                    FROM leave_requests
+                    WHERE leave_date = ? AND user_id = ? AND status IN ('PENDING', 'APPROVED')
+                    """,
+                    (d.isoformat(), user_id),
+                ).fetchone()
+                if existing:
+                    ex_rec = self._row_to_record(existing)
+                    conn.execute("ROLLBACK")
+                    return ActionResult(
+                        ok=False,
+                        message=(
+                            f"ℹ️ Tài khoản <b>{verified_name}</b> (ID: <code>{user_id}</code>) "
+                            f"đã có đơn <b>{format_leave_type(ex_rec.leave_type, ex_rec.early_time)}</b> "
+                            f"vào ngày <b>{format_date_with_weekday(d)}</b> rồi."
+                        ),
+                    )
+
+                conn.execute(
+                    "DELETE FROM leave_requests WHERE leave_date = ? AND user_id = ? AND status = 'REJECTED'",
+                    (d.isoformat(), user_id),
+                )
+                now = self.now_iso()
+                cur = conn.execute(
+                    """
+                    INSERT INTO leave_requests(
+                        leave_date, user_id, username, full_name, reason, leave_type, early_time, batch_id, status, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'EARLY_LEAVE', ?, '', 'PENDING', ?)
+                    """,
+                    (d.isoformat(), user_id, username or "", verified_name, clean_reason, clean_time, now),
+                )
+                rid = int(cur.lastrowid)
+                rec_row = conn.execute(
+                    f"SELECT {self._select_leave_cols()} FROM leave_requests WHERE id = ?",
+                    (rid,),
+                ).fetchone()
+                rec = self._row_to_record(rec_row)
+                conn.execute("COMMIT")
+
+                reason_line = f"\n📝 Lý do: <i>{clean_reason}</i>" if clean_reason else ""
+                msg = (
+                    f"⏳ <b>ĐÃ GỬI ĐƠN XIN VỀ SỚM #{rec.id} — CHỜ LEADER DUYỆT</b>\n"
+                    f"📅 Ngày: <b>{format_date_with_weekday(d)}</b>\n"
+                    f"🏃 Giờ xin về sớm: <b>{clean_time}</b>\n"
+                    f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}"
+                )
+                return ActionResult(
+                    ok=True,
+                    message=msg,
+                    record_id=rec.id,
+                    record=rec,
+                    records=[rec],
+                )
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+
     def review_leave(
         self, record_id: int, approve: bool, reviewer_id: int, reviewer_name: str
     ) -> ActionResult:
@@ -860,23 +989,25 @@ class LeaveService:
                 else:
                     date_summary = (
                         f"<b>{format_date_with_weekday(updated_rec.leave_date)}</b> "
-                        f"({format_leave_type(updated_rec.leave_type)})"
+                        f"({format_leave_type(updated_rec.leave_type, updated_rec.early_time)})"
                     )
 
+                is_early = updated_rec.leave_type == "EARLY_LEAVE"
+                doc_title = "ĐƠN XIN VỀ SỚM" if is_early else "ĐƠN NGHỈ"
                 if approve:
                     msg = (
-                        f"✅ <b>ĐƠN NGHỈ #{record_id} ĐÃ ĐƯỢC DUYỆT!</b>\n"
+                        f"✅ <b>{doc_title} #{record_id} ĐÃ ĐƯỢC DUYỆT!</b>\n"
                         f"📅 Thời gian: {date_summary}\n"
                         f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b> (🆔 <code>{updated_rec.user_id}</code>)\n"
                         f"👑 Người duyệt: <b>{reviewer_name}</b> (🆔 <code>{reviewer_id}</code>)"
                     )
                 else:
+                    freed_line = "" if is_early else "\n🔓 Suất nghỉ đã được mở lại cho team."
                     msg = (
-                        f"❌ <b>ĐƠN NGHỈ #{record_id} ĐÃ BỊ TỪ CHỐI</b>\n"
+                        f"❌ <b>{doc_title} #{record_id} ĐÃ BỊ TỪ CHỐI</b>\n"
                         f"📅 Thời gian: {date_summary}\n"
                         f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b> (🆔 <code>{updated_rec.user_id}</code>)\n"
-                        f"👑 Người xử lý: <b>{reviewer_name}</b> (🆔 <code>{reviewer_id}</code>)\n"
-                        f"🔓 Suất nghỉ đã được mở lại cho team."
+                        f"👑 Người xử lý: <b>{reviewer_name}</b> (🆔 <code>{reviewer_id}</code>){freed_line}"
                     )
                 return ActionResult(
                     ok=True,

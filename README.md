@@ -3,7 +3,7 @@
 Bot Telegram dành cho **đội Kỹ thuật & Leader** để đăng ký nghỉ phép, tự động kiểm tra giới hạn **tối đa 2 suất nghỉ** vào **Thứ 2 (đầu tuần)**, **Thứ 6 (cuối tuần)** và **các Ngày lễ**, đồng thời tra cứu lịch nghỉ toàn team nhanh chóng.
 
 ## 1. Quy tắc nghiệp vụ
-- **Thời gian đăng ký sớm (`MIN_ADVANCE_DAYS=3`):** Bắt buộc đăng ký trước **ít nhất 3 ngày** so với ngày nghỉ (đăng ký trong ngày, cách 1 ngày hoặc cách 2 ngày sẽ bị từ chối).
+- **Thời gian đăng ký sớm (`MIN_ADVANCE_DAYS=3`):** Chỉ áp dụng bắt buộc đăng ký trước **ít nhất 3 ngày** đối với **Thứ 2, Thứ 6 và Ngày lễ**. Các ngày còn lại trong tuần (Thứ 3, Thứ 4, Thứ 5...) không ràng buộc đăng ký trước 3 ngày.
 - **Thứ 2, Thứ 6 và Ngày lễ Việt Nam (01/01, 30/04, 01/05, 02/09 + ngày lễ tùy chỉnh do Leader thêm):** Giới hạn tối đa **2 suất nghỉ/ngày** (`MAX_SLOTS_RESTRICTED=2`).
   - Khi còn slot (`0/2`, `1/2`): Cho phép kỹ thuật đăng ký ngay.
   - Khi đủ slot (`2/2`): Tự động chặn đăng ký mới và báo tên 2 thành viên đã giữ suất.
@@ -13,6 +13,7 @@ Bot Telegram dành cho **đội Kỹ thuật & Leader** để đăng ký nghỉ 
 ## 2. Danh sách lệnh Telegram
 - `/start` hoặc `/menu` — Mở menu nút bấm trực quan
 - `/dangky DD/MM/YYYY [lý do]` — Đăng ký nghỉ ngày cụ thể (hoặc bấm nút chọn nhanh Thứ 2 / Thứ 6 / Ngày lễ)
+- `/vesom [DD/MM/YYYY] HH:MM [lý do]` — Đăng ký xin phép về sớm (cho phép đăng ký trong ngày, không chiếm suất nghỉ phép, gửi Leader duyệt)
 - `/tracuu DD/MM/YYYY` — Kiểm tra ngày đó đã có ai đăng ký chưa, còn bao nhiêu suất
 - `/lichcuatoi` — Xem các ngày nghỉ sắp tới của bạn
 - `/huy DD/MM/YYYY` — Hủy đơn nghỉ của bạn

@@ -1,5 +1,14 @@
 # CHANGELOG — BotDangKyNghiPhep
 
+## [1.6.0] - 2026-12-16
+### Added
+- Thêm tính năng **Đăng ký xin phép về sớm** (`EARLY_LEAVE`) với lệnh `/vesom [DD/MM/YYYY] HH:MM [lý do]` và nút **🏃 Xin phép về sớm** ngay trên menu chính (chọn nhanh Ngày → Giờ về → Lý do).
+- Đơn xin về sớm cho phép đăng ký ngay trong ngày (không áp dụng quy định trước 3 ngày), không chiếm suất nghỉ giới hạn 2 người/ngày, và vẫn đi qua quy trình Leader duyệt (`✅ Duyệt` / `❌ Từ chối`), hiển thị trong `/choduyet`, `/lichcuatoi`, `/baocao`.
+- Bổ sung cột `early_time` trong bảng `leave_requests` (tự động migrate) và Unit Test kiểm chứng.
+- **Lịch chọn ngày trực quan (Inline Calendar T2–CN):** Hiển thị đầy đủ tất cả các ngày trong tuần (kể cả Thứ 3, Thứ 4, Thứ 5...) kèm nút chuyển tháng `◀️`/`▶️`, chọn 1 ngày hoặc chọn ngày bắt đầu để kéo liền mạch nhiều ngày (2–5 ngày).
+### Changed
+- **Điều chỉnh quy định đăng ký sớm 3 ngày (`MIN_ADVANCE_DAYS=3`):** Chỉ áp dụng cho **Thứ 2, Thứ 6 & Ngày lễ**; các ngày còn lại trong tuần (Thứ 3, Thứ 4, Thứ 5...) được đăng ký ngay không ràng buộc trước 3 ngày. Bấm ngày không đủ điều kiện trên lịch sẽ hiện cảnh báo ngay lập tức.
+
 ## [1.5.0] - 2026-12-14
 ### Added
 - **Admin (`OWNER`) luôn được phép chat riêng (DM) với Bot**, kèm lệnh nhận quyền 1 lần duy nhất `/claimadmin`.
