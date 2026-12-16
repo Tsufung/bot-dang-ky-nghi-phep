@@ -115,15 +115,58 @@ class LeaveTelegramBot:
 
     def _leader_mentions_line(self) -> str:
         leaders = self.service.list_leaders(self.config.owner_ids, self.config.leader_ids)
-        if not leaders:
-            return "📣 <i>Chưa cấu hình Leader duyệt đơn (liên hệ Admin).</i>"
+        # Chỉ tag LEADER (không tag OWNER) để tránh spam chủ bot
+        only_leaders = [x for x in leaders if x[3] == "LEADER"]
+        if not only_leaders:
+            return "📣 Chờ Leader @khakthcm duyệt đơn"
         tags = []
-        for uid, name, uname, _ in leaders:
+        for uid, name, uname, _ in only_leaders:
             if uname:
                 tags.append(f"@{html.escape(uname)}")
             else:
                 tags.append(f'<a href="tg://user?id={uid}">{html.escape(name)}</a>')
-        return "📣 Thông báo Leader duyệt đơn: " + ", ".join(tags)
+        return "📣 Chờ Leader " + ", ".join(tags) + " duyệt đơn"
+
+    def _get_notify_group_id(self) -> int | None:
+        raw = self.service.get_setting("notify_group_id", "")
+        if raw and (raw.isdigit() or (raw.startswith("-") and raw[1:].isdigit())):
+            return int(raw)
+        if self.config.allowed_group_ids:
+            return next(iter(self.config.allowed_group_ids))
+        return None
+
+    async def _publish_submission(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+        res,
+        is_callback: bool,
+    ) -> None:
+        """Gửi thông báo hoàn tất lên Group chung (kèm nút duyệt cho Leader) và xác nhận gọn cho người dùng."""
+        chat = update.effective_chat
+        uid, _, _ = _display_name(update)
+        group_id = self._get_notify_group_id()
+        group_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+
+        if chat and chat.type == ChatType.PRIVATE and group_id is not None:
+            try:
+                await context.bot.send_message(
+                    chat_id=group_id,
+                    text=group_msg,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._approval_kb(res.record_id),
+                )
+                dm_confirm = (
+                    f"{res.message}\n\n"
+                    f"📨 <i>Đã gửi thông báo lên Group chung, đang chờ Leader duyệt!</i>"
+                )
+                await self._reply_or_edit(update, dm_confirm, self._main_menu_kb(uid), is_callback)
+                return
+            except Exception as exc:
+                logger.warning("Không gửi được thông báo lên group %s: %s", group_id, exc)
+
+        # Fallback: gửi ngay trong chat hiện tại (Group hoặc khi chưa có group_id)
+        await self._reply_or_edit(update, group_msg, self._approval_kb(res.record_id), is_callback)
 
     def _approval_kb(self, record_id: int) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
@@ -248,30 +291,20 @@ class LeaveTelegramBot:
         uid, full_name, username = _display_name(update)
         self.service.log_interaction(uid, full_name, username, chat.id, str(chat.type), action_label)
 
-        if chat.type == ChatType.PRIVATE:
-            # Admin (OWNER) and users explicitly granted via /allowdm are allowed to chat privately!
-            if self.service.can_use_dm(uid, self.config.owner_ids, self.config.leader_ids):
-                return True
-            msg = (
-                "🚫 <b>Bot chỉ hoạt động trong Group kỹ thuật, không hỗ trợ chat riêng!</b>\n"
-                "Vui lòng vào Group để đăng ký nghỉ phép hoặc liên hệ Admin để được cấp quyền chat riêng."
-            )
-            if update.callback_query:
-                await update.callback_query.answer("Bạn chưa được Admin cấp quyền chat riêng!", show_alert=True)
-            elif update.effective_message:
-                await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
-            return False
+        if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+            if self.config.allowed_group_ids and chat.id not in self.config.allowed_group_ids:
+                if update.callback_query:
+                    await update.callback_query.answer("Group này chưa được cấp phép dùng bot!", show_alert=True)
+                elif update.effective_message:
+                    await update.effective_message.reply_text(
+                        f"🚫 Group này (<code>{chat.id}</code>) chưa được cấp phép sử dụng bot.",
+                        parse_mode=ParseMode.HTML,
+                    )
+                return False
+            self.service.set_setting("notify_group_id", str(chat.id))
+            return True
 
-        if self.config.allowed_group_ids and chat.id not in self.config.allowed_group_ids:
-            if update.callback_query:
-                await update.callback_query.answer("Group này chưa được cấp phép dùng bot!", show_alert=True)
-            elif update.effective_message:
-                await update.effective_message.reply_text(
-                    f"🚫 Group này (<code>{chat.id}</code>) chưa được cấp phép sử dụng bot.",
-                    parse_mode=ParseMode.HTML,
-                )
-            return False
-
+        # Cho phép tất cả thành viên dùng chat riêng (DM) để thao tác chọn lịch/giờ riêng tư, không spam Group!
         return True
 
     def _resolve_target_user_id(
@@ -314,11 +347,7 @@ class LeaveTelegramBot:
                 leave_type=leave_type,
             )
             if res.ok and res.record_id is not None:
-                await msg.reply_text(
-                    res.message,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=self._approval_kb(res.record_id),
-                )
+                await self._publish_submission(update, context, res, is_callback=False)
             else:
                 await msg.reply_text(
                     res.message,
@@ -401,12 +430,39 @@ class LeaveTelegramBot:
         lines.append("\n<i>Cấp quyền: <code>/allowdm ID</code> • Thu hồi: <code>/blockdm ID</code></i>")
         await update.effective_message.reply_text("\n".join(lines), parse_mode=ParseMode.HTML)
 
+    async def _send_dm_redirect(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, payload: str, label: str
+    ) -> None:
+        bot_username = context.bot.username or ""
+        if not bot_username:
+            me = await context.bot.get_me()
+            bot_username = me.username or ""
+        url = f"https://t.me/{bot_username}?start={payload}"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton(label, url=url)]])
+        await update.effective_message.reply_text(
+            "🔒 Để tránh làm loãng tin nhắn Group, vui lòng bấm nút bên dưới để chọn ngày/giờ riêng tư.\n"
+            "<i>(Sau khi hoàn tất, Bot sẽ tự động gửi thông báo đơn lên Group này cho Leader duyệt.)</i>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=kb,
+        )
+
     # ==================== COMMAND HANDLERS ====================
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard_group(update, "/start"):
             return
+        chat = update.effective_chat
         uid, full_name, username = _display_name(update)
         member = self.service.sync_member(uid, full_name, username)
+        if chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+            await self._send_dm_redirect(update, context, "menu", "📝 Mở menu đăng ký riêng tư")
+            return
+        payload = (context.args[0].lower() if context.args else "")
+        if payload == "reg":
+            await self._send_leave_type_picker(update, is_callback=False)
+            return
+        if payload == "early":
+            await self._send_early_date_picker(update, is_callback=False)
+            return
         await update.effective_message.reply_text(
             self._welcome_text(member.display_name, uid),
             parse_mode=ParseMode.HTML,
@@ -434,6 +490,9 @@ class LeaveTelegramBot:
             return
         uid, full_name, username = _display_name(update)
         if not context.args:
+            if update.effective_chat and update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+                await self._send_dm_redirect(update, context, "reg", "📅 Mở lịch đăng ký nghỉ riêng tư")
+                return
             await self._send_leave_type_picker(update, is_callback=False)
             return
 
@@ -517,6 +576,9 @@ class LeaveTelegramBot:
             return
         uid, full_name, username = _display_name(update)
         if not context.args:
+            if update.effective_chat and update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
+                await self._send_dm_redirect(update, context, "early", "🏃 Mở bảng xin về sớm riêng tư")
+                return
             await self._send_early_date_picker(update, is_callback=False)
             return
 
@@ -1061,12 +1123,17 @@ class LeaveTelegramBot:
         kb = InlineKeyboardMarkup(
             [
                 [
-                    InlineKeyboardButton("🕒 15:30", callback_data=f"earlytime:{iso}:1530"),
                     InlineKeyboardButton("🕓 16:00", callback_data=f"earlytime:{iso}:1600"),
+                    InlineKeyboardButton("🕓 16:15", callback_data=f"earlytime:{iso}:1615"),
+                    InlineKeyboardButton("🕟 16:30", callback_data=f"earlytime:{iso}:1630"),
                 ],
                 [
-                    InlineKeyboardButton("🕟 16:30", callback_data=f"earlytime:{iso}:1630"),
+                    InlineKeyboardButton("🕟 16:45", callback_data=f"earlytime:{iso}:1645"),
                     InlineKeyboardButton("🕔 17:00", callback_data=f"earlytime:{iso}:1700"),
+                    InlineKeyboardButton("🕔 17:15", callback_data=f"earlytime:{iso}:1715"),
+                ],
+                [
+                    InlineKeyboardButton("🕠 17:30", callback_data=f"earlytime:{iso}:1730"),
                 ],
                 [InlineKeyboardButton("⬅️ Chọn lại ngày", callback_data="menu:early")],
             ]
@@ -1341,8 +1408,7 @@ class LeaveTelegramBot:
                 leave_type=state.get("leave_type", "FULL"),
             )
             if res.ok and res.record_id is not None:
-                full_msg = res.message
-                await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
+                await self._publish_submission(update, context, res, is_callback=True)
             else:
                 kb = InlineKeyboardMarkup(
                     [
@@ -1412,8 +1478,7 @@ class LeaveTelegramBot:
                 reason=early_reason_map.get(rcode, ""),
             )
             if res.ok and res.record_id is not None:
-                full_msg = res.message
-                await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
+                await self._publish_submission(update, context, res, is_callback=True)
             else:
                 kb = InlineKeyboardMarkup(
                     [

@@ -236,12 +236,35 @@ class LeaveService:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )
+                """
+            )
 
     def today(self) -> date:
         return datetime.now(self.tz).date()
 
     def now_iso(self) -> str:
         return datetime.now(self.tz).strftime("%Y-%m-%d %H:%M:%S")
+
+    def set_setting(self, key: str, value: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO bot_settings(key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, value),
+            )
+
+    def get_setting(self, key: str, default: str = "") -> str:
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM bot_settings WHERE key = ?", (key,)).fetchone()
+            return str(row["value"]) if row else default
 
     # ==================== MEMBER IDENTITY, RBAC & LOGGING ====================
     def _row_to_member(self, row: sqlite3.Row) -> MemberProfile:
