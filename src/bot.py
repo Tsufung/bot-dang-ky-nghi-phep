@@ -98,6 +98,9 @@ class LeaveTelegramBot:
     def __init__(self, config: BotConfig, service: LeaveService) -> None:
         self.config = config
         self.service = service
+        # Per-user calendar multi-select & text reason state:
+        # uid -> {"leave_type": str, "dates": set[date], "chat_id": int, "awaiting_reason": bool, "year": int, "month": int}
+        self._pending_selections: dict[int, dict] = {}
 
     def get_role(self, user_id: int) -> str:
         return self.service.get_effective_role(
@@ -286,16 +289,52 @@ class LeaveTelegramBot:
             return ru.id, rname
         return None, ""
 
-    # ==================== PRIVATE CHAT BLOCKER ====================
-    async def on_private_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        if await self._guard_group(update, "private_dm"):
-            # Permitted DM user sent plain text -> show menu cleanly
-            uid, full_name, _ = _display_name(update)
-            await update.effective_message.reply_text(
-                self._welcome_text(full_name, uid),
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._main_menu_kb(uid),
+    # ==================== TEXT MESSAGE & PRIVATE CHAT HANDLER ====================
+    async def on_text_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat = update.effective_chat
+        msg = update.effective_message
+        if not chat or not msg or not update.effective_user:
+            return
+        uid, full_name, username = _display_name(update)
+        state = self._pending_selections.get(uid)
+        if state and state.get("awaiting_reason") and state.get("chat_id") == chat.id:
+            if not await self._guard_group(update, "leave_reason_text"):
+                return
+            reason = (msg.text or "").strip()
+            selected_dates = sorted(state.get("dates") or [])
+            leave_type = state.get("leave_type", "FULL")
+            self._pending_selections.pop(uid, None)
+            if not selected_dates:
+                return
+            res = self.service.register_leave_dates(
+                dates=selected_dates,
+                user_id=uid,
+                full_name=full_name,
+                username=username,
+                reason=reason,
+                leave_type=leave_type,
             )
+            if res.ok and res.record_id is not None:
+                await msg.reply_text(
+                    f"{res.message}\n\n{self._leader_mentions_line()}",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._approval_kb(res.record_id),
+                )
+            else:
+                await msg.reply_text(
+                    res.message,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._main_menu_kb(uid),
+                )
+            return
+
+        if chat.type == ChatType.PRIVATE:
+            if await self._guard_group(update, "private_dm"):
+                await msg.reply_text(
+                    self._welcome_text(full_name, uid),
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=self._main_menu_kb(uid),
+                )
 
     async def cmd_claim_admin(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Cho phép Chủ Bot nhận quyền OWNER 1 lần duy nhất khi chưa cấu hình OWNER_IDS."""
@@ -850,40 +889,45 @@ class LeaveTelegramBot:
         is_callback: bool,
         year: int | None = None,
         month: int | None = None,
-        start_iso: str = "",
     ) -> None:
+        uid, _, _ = _display_name(update)
+        chat_id = update.effective_chat.id if update.effective_chat else 0
         today = self.service.today()
-        start_d = date.fromisoformat(start_iso) if start_iso else None
-        y = year or (start_d.year if start_d else today.year)
-        m = month or (start_d.month if start_d else today.month)
+        state = self._pending_selections.get(uid)
+        if not state or state.get("leave_type") != leave_type:
+            state = {
+                "leave_type": leave_type,
+                "dates": set(),
+                "chat_id": chat_id,
+                "awaiting_reason": False,
+                "year": today.year,
+                "month": today.month,
+            }
+            self._pending_selections[uid] = state
+        else:
+            state["awaiting_reason"] = False
+            state["chat_id"] = chat_id
+
+        y = year or state.get("year") or today.year
+        m = month or state.get("month") or today.month
+        state["year"] = y
+        state["month"] = m
+        selected_dates: set[date] = state["dates"]
 
         prev_y, prev_m = (y - 1, 12) if m == 1 else (y, m - 1)
         next_y, next_m = (y + 1, 1) if m == 12 else (y, m + 1)
 
-        rows: list[list[InlineKeyboardButton]] = []
-        if start_d is not None and leave_type == "FULL":
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        f"✅ Xác nhận nghỉ 1 ngày ({format_date_vi(start_d)})",
-                        callback_data=f"confirm1:{start_d.isoformat()}",
-                    )
-                ]
-            )
-
-        rows.append(
+        rows: list[list[InlineKeyboardButton]] = [
             [
-                InlineKeyboardButton("◀️", callback_data=f"cal:{leave_type}:{num_days}:{prev_y}:{prev_m}:{start_iso}"),
+                InlineKeyboardButton("◀️", callback_data=f"cal:{prev_y}:{prev_m}"),
                 InlineKeyboardButton(f"📅 Tháng {m:02d}/{y}", callback_data="noop"),
-                InlineKeyboardButton("▶️", callback_data=f"cal:{leave_type}:{num_days}:{next_y}:{next_m}:{start_iso}"),
-            ]
-        )
-        rows.append(
+                InlineKeyboardButton("▶️", callback_data=f"cal:{next_y}:{next_m}"),
+            ],
             [
                 InlineKeyboardButton(wd, callback_data="noop")
                 for wd in ("T2", "T3", "T4", "T5", "T6", "T7", "CN")
-            ]
-        )
+            ],
+        ]
 
         for week in calendar.monthcalendar(y, m):
             week_row: list[InlineKeyboardButton] = []
@@ -897,7 +941,7 @@ class LeaveTelegramBot:
                     continue
                 st = self.service.get_day_status(d)
                 days_ahead = (d - today).days
-                if start_d is not None and d == start_d:
+                if d in selected_dates:
                     btn_label = f"✅{day}"
                 elif st.is_full:
                     btn_label = f"{day}🔴"
@@ -905,29 +949,60 @@ class LeaveTelegramBot:
                     btn_label = f"{day}⏳"
                 else:
                     btn_label = str(day)
-                cb = (
-                    f"rangeend:{start_iso}:{d.isoformat()}"
-                    if (leave_type == "FULL" and start_iso)
-                    else f"pickdate:{leave_type}:{num_days}:{d.isoformat()}"
+                week_row.append(
+                    InlineKeyboardButton(btn_label, callback_data=f"caltoggle:{d.isoformat()}")
                 )
-                week_row.append(InlineKeyboardButton(btn_label, callback_data=cb))
             rows.append(week_row)
 
+        if selected_dates:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"✅ Xác nhận ({len(selected_dates)} ngày)",
+                        callback_data="calconfirm",
+                    )
+                ]
+            )
         rows.append([InlineKeyboardButton("⬅️ Chọn lại hình thức", callback_data="menu:register")])
 
-        if leave_type == "FULL" and start_d is not None:
-            text = (
-                f"📅 <b>BƯỚC 2/3 — ĐÃ CHỌN NGÀY BẮT ĐẦU: {format_date_with_weekday(start_d)}</b>\n"
-                f"<i>• Bấm <b>✅ Xác nhận nghỉ 1 ngày</b> ở trên, HOẶC bấm thêm <b>ngày kết thúc</b> trên lịch để chọn nghỉ nhiều ngày liên tiếp.</i>"
-            )
-        else:
-            kind_txt = format_leave_type(leave_type) if leave_type != "FULL" else "Chọn ngày trên lịch"
-            text = (
-                f"📅 <b>BƯỚC 2/3 — CHỌN NGÀY TRÊN LỊCH ({kind_txt})</b>\n"
-                f"<i>• Thứ 2, Thứ 6 & Ngày lễ: cần đăng ký trước {self.config.min_advance_days} ngày (⏳ = chưa đủ 3 ngày, 🔴 = đủ suất).\n"
-                f"• Thứ 3, 4, 5 & ngày thường: chọn nghỉ ngay không cần trước {self.config.min_advance_days} ngày.</i>"
-            )
+        kind_txt = format_leave_type(leave_type) if leave_type != "FULL" else "Chọn ngày trên lịch"
+        sel_line = ""
+        if selected_dates:
+            sel_str = ", ".join(format_date_vi(d) for d in sorted(selected_dates))
+            sel_line = f"\n✅ <b>Đang chọn ({len(selected_dates)} ngày):</b> {sel_str}"
+        text = (
+            f"📅 <b>BƯỚC 2/3 — CHỌN NGÀY TRÊN LỊCH ({kind_txt})</b>{sel_line}\n"
+            f"<i>• Bấm vào từng ngày để tick chọn ✅ (có thể chọn 1 ngày, nhiều ngày liên tiếp hoặc các ngày khác tuần), bấm lại để bỏ chọn.\n"
+            f"• Thứ 2, Thứ 6 & Ngày lễ: cần đăng ký trước {self.config.min_advance_days} ngày (⏳ = chưa đủ 3 ngày, 🔴 = đủ suất).</i>"
+        )
         await self._reply_or_edit(update, text, InlineKeyboardMarkup(rows), is_callback)
+
+    async def _send_reason_input_prompt(self, update: Update, is_callback: bool) -> None:
+        uid, _, _ = _display_name(update)
+        state = self._pending_selections.get(uid)
+        if not state or not state.get("dates"):
+            await self._send_leave_type_picker(update, is_callback)
+            return
+        state["awaiting_reason"] = True
+        selected_dates = sorted(state["dates"])
+        leave_type = state.get("leave_type", "FULL")
+        if len(selected_dates) == 1:
+            summary = f"{format_date_with_weekday(selected_dates[0])} — {format_leave_type(leave_type)}"
+        else:
+            summary = f"{len(selected_dates)} ngày: " + ", ".join(format_date_vi(d) for d in selected_dates)
+        text = (
+            f"📝 <b>BƯỚC 3/3 — NHẬP LÝ DO NGHỈ PHÉP</b>\n"
+            f"📌 Ngày đã chọn: <b>{summary}</b>\n\n"
+            f"👉 Vui lòng <b>nhắn trực tiếp lý do nghỉ</b> vào khung chat để gửi đơn cho Leader duyệt.\n"
+            f"<i>(Hoặc bấm nút bên dưới nếu không cần ghi lý do)</i>"
+        )
+        kb = InlineKeyboardMarkup(
+            [
+                [InlineKeyboardButton("✅ Gửi ngay (Không ghi lý do)", callback_data="calsubmit_noreason")],
+                [InlineKeyboardButton("⬅️ Quay lại chọn ngày", callback_data="calback")],
+            ]
+        )
+        await self._reply_or_edit(update, text, kb, is_callback)
 
     async def _send_reason_picker(
         self, update: Update, leave_type: str, num_days: int, target_date: date, is_callback: bool
@@ -1199,6 +1274,85 @@ class LeaveTelegramBot:
         if data == "noop":
             await query.answer()
             return
+        if data.startswith("caltoggle:"):
+            iso = data.split(":", 1)[1]
+            d = date.fromisoformat(iso)
+            state = self._pending_selections.get(uid)
+            if not state:
+                state = {
+                    "leave_type": "FULL",
+                    "dates": set(),
+                    "chat_id": update.effective_chat.id if update.effective_chat else 0,
+                    "awaiting_reason": False,
+                    "year": d.year,
+                    "month": d.month,
+                }
+                self._pending_selections[uid] = state
+            selected: set[date] = state["dates"]
+            if d in selected:
+                selected.remove(d)
+                await query.answer(f"Đã bỏ chọn {format_date_vi(d)}")
+            else:
+                ok, err_msg = self.service.validate_leave_selection(d, 1, uid)
+                if not ok:
+                    await query.answer(f"⚠️ {err_msg}", show_alert=True)
+                    return
+                if state["leave_type"] in ("HALF_AM", "HALF_PM"):
+                    selected.clear()
+                elif len(selected) >= 14:
+                    await query.answer("⚠️ Tối đa 14 ngày trong 1 lần đăng ký!", show_alert=True)
+                    return
+                selected.add(d)
+                await query.answer(f"✅ Đã chọn {format_date_vi(d)}")
+            await self._send_date_picker(
+                update, state["leave_type"], 1, True, year=state["year"], month=state["month"]
+            )
+            return
+        if data == "calconfirm":
+            state = self._pending_selections.get(uid)
+            if not state or not state.get("dates"):
+                await query.answer("⚠️ Bạn chưa chọn ngày nào!", show_alert=True)
+                return
+            await query.answer()
+            await self._send_reason_input_prompt(update, True)
+            return
+        if data == "calback":
+            await query.answer()
+            state = self._pending_selections.get(uid)
+            if state:
+                state["awaiting_reason"] = False
+                await self._send_date_picker(
+                    update, state["leave_type"], 1, True, year=state["year"], month=state["month"]
+                )
+            else:
+                await self._send_leave_type_picker(update, True)
+            return
+        if data == "calsubmit_noreason":
+            await query.answer()
+            state = self._pending_selections.pop(uid, None)
+            if not state or not state.get("dates"):
+                await self._send_leave_type_picker(update, True)
+                return
+            res = self.service.register_leave_dates(
+                dates=sorted(state["dates"]),
+                user_id=uid,
+                full_name=full_name,
+                username=username,
+                reason="",
+                leave_type=state.get("leave_type", "FULL"),
+            )
+            if res.ok and res.record_id is not None:
+                full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+                await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
+            else:
+                kb = InlineKeyboardMarkup(
+                    [
+                        [InlineKeyboardButton("📝 Đăng ký ngày khác", callback_data="menu:register")],
+                        [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
+                    ]
+                )
+                await self._reply_or_edit(update, res.message, kb, True)
+            return
         if data.startswith("pickdate:"):
             _, ltype, ndays_s, iso = data.split(":", 3)
             d = date.fromisoformat(iso)
@@ -1207,56 +1361,30 @@ class LeaveTelegramBot:
                 await query.answer(f"⚠️ {err_msg}", show_alert=True)
                 return
             await query.answer()
-            if ltype == "FULL" and int(ndays_s) == 1:
-                await self._send_date_picker(update, "FULL", 1, True, year=d.year, month=d.month, start_iso=iso)
-            else:
-                await self._send_reason_picker(update, ltype, int(ndays_s), d, True)
-            return
-        if data.startswith("rangeend:"):
-            _, start_iso, end_iso = data.split(":", 2)
-            d1 = date.fromisoformat(start_iso)
-            d2 = date.fromisoformat(end_iso)
-            if d2 < d1:
-                ok, err_msg = self.service.validate_leave_selection(d2, 1, uid)
-                if not ok:
-                    await query.answer(f"⚠️ {err_msg}", show_alert=True)
-                    return
-                await query.answer()
-                await self._send_date_picker(update, "FULL", 1, True, year=d2.year, month=d2.month, start_iso=end_iso)
-                return
-            num_days = (d2 - d1).days + 1
-            if num_days > 14:
-                await query.answer("⚠️ Tối đa 14 ngày liên tiếp!", show_alert=True)
-                return
-            ok, err_msg = self.service.validate_leave_selection(d1, num_days, uid)
-            if not ok:
-                await query.answer(f"⚠️ {err_msg}", show_alert=True)
-                return
-            await query.answer()
-            await self._send_reason_picker(update, "FULL", num_days, d1, True)
-            return
-        if data.startswith("confirm1:"):
-            iso = data.split(":", 1)[1]
-            d = date.fromisoformat(iso)
-            ok, err_msg = self.service.validate_leave_selection(d, 1, uid)
-            if not ok:
-                await query.answer(f"⚠️ {err_msg}", show_alert=True)
-                return
-            await query.answer()
-            await self._send_reason_picker(update, "FULL", 1, d, True)
+            self._pending_selections[uid] = {
+                "leave_type": ltype,
+                "dates": {d + timedelta(days=i) for i in range(int(ndays_s))},
+                "chat_id": update.effective_chat.id if update.effective_chat else 0,
+                "awaiting_reason": True,
+                "year": d.year,
+                "month": d.month,
+            }
+            await self._send_reason_input_prompt(update, True)
             return
 
         await query.answer()
 
         if data == "menu:home":
+            self._pending_selections.pop(uid, None)
             await self._reply_or_edit(update, self._welcome_text(member.display_name, uid), self._main_menu_kb(uid), True)
         elif data == "menu:register":
+            self._pending_selections.pop(uid, None)
             await self._send_leave_type_picker(update, True)
         elif data.startswith("cal:"):
-            parts = data.split(":")
-            ltype, ndays_s, y_s, m_s = parts[1], parts[2], parts[3], parts[4]
-            s_iso = parts[5] if len(parts) > 5 else ""
-            await self._send_date_picker(update, ltype, int(ndays_s), True, year=int(y_s), month=int(m_s), start_iso=s_iso)
+            _, y_s, m_s = data.split(":", 2)
+            state = self._pending_selections.get(uid)
+            ltype = state["leave_type"] if state else "FULL"
+            await self._send_date_picker(update, ltype, 1, True, year=int(y_s), month=int(m_s))
         elif data == "menu:early":
             await self._send_early_date_picker(update, True)
         elif data.startswith("earlydate:"):
@@ -1456,8 +1584,8 @@ class LeaveTelegramBot:
         app.add_handler(CommandHandler("datten", self.cmd_leader_set_name))
         app.add_handler(CommandHandler("danhsachnv", self.cmd_leader_members))
         app.add_handler(CallbackQueryHandler(self.on_callback))
-        # Block any non-command private DM messages
-        app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~filters.COMMAND, self.on_private_message))
+        # Handle free-text reason input (group or permitted DM) & block unauthorized private DMs
+        app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, self.on_text_message))
         return app
 
 

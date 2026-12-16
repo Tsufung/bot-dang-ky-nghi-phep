@@ -673,10 +673,37 @@ class LeaveService:
         leave_type: str = "FULL",
         today_override: date | None = None,
     ) -> ActionResult:
+        if num_days < 1 or num_days > 14:
+            return ActionResult(ok=False, message="⚠️ Số ngày nghỉ hợp lệ từ 1 đến 14 ngày.")
+        target_dates = [start_date + timedelta(days=i) for i in range(num_days)]
+        return self.register_leave_dates(
+            dates=target_dates,
+            user_id=user_id,
+            full_name=full_name,
+            username=username,
+            reason=reason,
+            leave_type=leave_type,
+            today_override=today_override,
+        )
+
+    def register_leave_dates(
+        self,
+        dates: list[date],
+        user_id: int,
+        full_name: str,
+        username: str = "",
+        reason: str = "",
+        leave_type: str = "FULL",
+        today_override: date | None = None,
+    ) -> ActionResult:
+        """Đăng ký nghỉ cho 1 hoặc nhiều ngày bất kỳ (liên tiếp hoặc rời rạc) trong 1 đơn."""
         ref_today = today_override or self.today()
+        target_dates = sorted(set(dates))
+        num_days = len(target_dates)
         if num_days < 1 or num_days > 14:
             return ActionResult(ok=False, message="⚠️ Số ngày nghỉ hợp lệ từ 1 đến 14 ngày.")
 
+        start_date = target_dates[0]
         if start_date < ref_today:
             return ActionResult(
                 ok=False,
@@ -686,7 +713,6 @@ class LeaveService:
         clean_type = leave_type if (num_days == 1 and leave_type in LEAVE_TYPE_LABELS) else "FULL"
         clean_name = (full_name or "").strip() or f"User {user_id}"
         clean_reason = (reason or "").strip()[:160]
-        target_dates = [start_date + timedelta(days=i) for i in range(num_days)]
 
         with self._connect() as conn:
             try:
@@ -780,12 +806,12 @@ class LeaveService:
                         f"📊 Trạng thái slot: <b>{slot_info}</b>"
                     )
                 else:
-                    end_date = target_dates[-1]
                     ids_str = ", ".join(f"#{r.id}" for r in inserted)
+                    dates_list_str = ", ".join(format_date_with_weekday(d) for d in target_dates)
                     msg = (
                         f"⏳ <b>ĐÃ GỬI ĐƠN NGHỈ NHIỀU NGÀY ({num_days} ngày) — CHỜ LEADER DUYỆT</b>\n"
-                        f"📆 Từ <b>{format_date_with_weekday(start_date)}</b> đến <b>{format_date_with_weekday(end_date)}</b>\n"
-                        f"⏰ Hình thức: <b>Nghỉ {num_days} ngày liên tiếp</b> ({ids_str})\n"
+                        f"📆 Các ngày nghỉ: <b>{dates_list_str}</b>\n"
+                        f"⏰ Hình thức: <b>Nghỉ {num_days} ngày</b> ({ids_str})\n"
                         f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}"
                     )
                 return ActionResult(
