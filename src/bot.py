@@ -315,7 +315,7 @@ class LeaveTelegramBot:
             )
             if res.ok and res.record_id is not None:
                 await msg.reply_text(
-                    f"{res.message}\n\n{self._leader_mentions_line()}",
+                    res.message,
                     parse_mode=ParseMode.HTML,
                     reply_markup=self._approval_kb(res.record_id),
                 )
@@ -453,7 +453,7 @@ class LeaveTelegramBot:
             res = self.service.register_leave_range(d1, num_days, uid, full_name, username=username, reason=reason)
             if res.ok and res.record_id is not None:
                 await update.effective_message.reply_text(
-                    f"{res.message}\n\n{self._leader_mentions_line()}",
+                    res.message,
                     parse_mode=ParseMode.HTML,
                     reply_markup=self._approval_kb(res.record_id),
                 )
@@ -497,7 +497,7 @@ class LeaveTelegramBot:
             d, uid, full_name, username=username, reason=reason, leave_type=leave_type
         )
         if res.ok and res.record_id is not None:
-            full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+            full_msg = res.message
             await update.effective_message.reply_text(
                 full_msg,
                 parse_mode=ParseMode.HTML,
@@ -1341,7 +1341,7 @@ class LeaveTelegramBot:
                 leave_type=state.get("leave_type", "FULL"),
             )
             if res.ok and res.record_id is not None:
-                full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+                full_msg = res.message
                 await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
             else:
                 kb = InlineKeyboardMarkup(
@@ -1412,7 +1412,7 @@ class LeaveTelegramBot:
                 reason=early_reason_map.get(rcode, ""),
             )
             if res.ok and res.record_id is not None:
-                full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+                full_msg = res.message
                 await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
             else:
                 kb = InlineKeyboardMarkup(
@@ -1453,7 +1453,7 @@ class LeaveTelegramBot:
                 leave_type=ltype,
             )
             if res.ok and res.record_id is not None:
-                full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+                full_msg = res.message
                 await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
             else:
                 kb = InlineKeyboardMarkup(
@@ -1493,7 +1493,7 @@ class LeaveTelegramBot:
             d = date.fromisoformat(data.split(":", 1)[1])
             res = self.service.register_leave(d, uid, full_name, username=username)
             if res.ok and res.record_id is not None:
-                full_msg = f"{res.message}\n\n{self._leader_mentions_line()}"
+                full_msg = res.message
                 await self._reply_or_edit(update, full_msg, self._approval_kb(res.record_id), True)
             else:
                 kb = InlineKeyboardMarkup(
