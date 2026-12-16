@@ -175,7 +175,6 @@ class LeaveTelegramBot:
                     InlineKeyboardButton(f"✅ Duyệt đơn #{record_id}", callback_data=f"approve:{record_id}"),
                     InlineKeyboardButton(f"❌ Từ chối đơn #{record_id}", callback_data=f"reject:{record_id}"),
                 ],
-                [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
             ]
         )
 
@@ -218,13 +217,12 @@ class LeaveTelegramBot:
         is_leader_or_higher = self.can_approve(user_id)
 
         basic_cmds = (
-            "• <b>Lệnh cơ bản:</b>\n"
-            "  – <code>/dangky DD/MM/YYYY [lý do]</code> : Đăng ký nghỉ phép\n"
-            "  – <code>/vesom [DD/MM/YYYY] HH:MM [lý do]</code> : Đăng ký xin phép về sớm\n"
-            "  – <code>/tracuu DD/MM/YYYY</code> : Tra cứu slot nghỉ\n"
+            "• <b>Lệnh nhanh trong Group:</b>\n"
+            "  – <code>/xinoff DD/MM/YYYY [lý do]</code> : Xin nghỉ phép (check đủ điều kiện 3 ngày & slot)\n"
+            "  – <code>/xinvesom DD/MM/YYYY 16h15 [lý do]</code> : Xin phép về sớm\n"
+            "  – <code>/checkslotnghi [DD/MM/YYYY]</code> : Tra cứu slot nghỉ\n"
             "  – <code>/lichcuatoi</code> : Xem lịch nghỉ của tôi\n"
-            "  – <code>/huy DD/MM/YYYY</code> : Hủy đơn nghỉ của tôi\n"
-            "  – <code>/myid</code> : Xem Telegram ID của bạn"
+            "  – <code>/huy DD/MM/YYYY</code> : Hủy đơn nghỉ của tôi"
         )
 
         leader_block = ""
@@ -491,7 +489,14 @@ class LeaveTelegramBot:
         uid, full_name, username = _display_name(update)
         if not context.args:
             if update.effective_chat and update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
-                await self._send_dm_redirect(update, context, "reg", "📅 Mở lịch đăng ký nghỉ riêng tư")
+                await update.effective_message.reply_text(
+                    "📝 <b>Cú pháp xin nghỉ phép trực tiếp:</b>\n"
+                    "• Nghỉ 1 ngày: <code>/xinoff 25/12/2026 Việc gia đình</code>\n"
+                    "• Nghỉ nửa ngày: <code>/xinoff 25/12/2026 sang Khám bệnh</code> (hoặc <code>chieu</code>)\n"
+                    "• Nghỉ nhiều ngày: <code>/xinoff 25/12/2026-26/12/2026 Về quê</code>\n"
+                    "<i>(Thứ 2, Thứ 6 & Ngày lễ: tối đa 2 suất/ngày, đăng ký trước ít nhất 3 ngày.)</i>",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             await self._send_leave_type_picker(update, is_callback=False)
             return
@@ -511,14 +516,10 @@ class LeaveTelegramBot:
             reason = " ".join(context.args[1:])
             res = self.service.register_leave_range(d1, num_days, uid, full_name, username=username, reason=reason)
             if res.ok and res.record_id is not None:
-                await update.effective_message.reply_text(
-                    res.message,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=self._approval_kb(res.record_id),
-                )
+                await self._publish_submission(update, context, res, is_callback=False)
             else:
                 await update.effective_message.reply_text(
-                    res.message, parse_mode=ParseMode.HTML, reply_markup=self._main_menu_kb(uid)
+                    res.message, parse_mode=ParseMode.HTML
                 )
             return
 
@@ -556,17 +557,11 @@ class LeaveTelegramBot:
             d, uid, full_name, username=username, reason=reason, leave_type=leave_type
         )
         if res.ok and res.record_id is not None:
-            full_msg = res.message
-            await update.effective_message.reply_text(
-                full_msg,
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._approval_kb(res.record_id),
-            )
+            await self._publish_submission(update, context, res, is_callback=False)
         else:
             await update.effective_message.reply_text(
                 res.message,
                 parse_mode=ParseMode.HTML,
-                reply_markup=self._main_menu_kb(uid),
             )
 
     async def cmd_early_leave(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -577,7 +572,12 @@ class LeaveTelegramBot:
         uid, full_name, username = _display_name(update)
         if not context.args:
             if update.effective_chat and update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
-                await self._send_dm_redirect(update, context, "early", "🏃 Mở bảng xin về sớm riêng tư")
+                await update.effective_message.reply_text(
+                    "🏃 <b>Cú pháp xin phép về sớm trực tiếp:</b>\n"
+                    "• Ngày cụ thể: <code>/xinvesom 16/12/2026 16h15 Việc gia đình</code>\n"
+                    "• Hôm nay: <code>/xinvesom 16h15 Đón con</code>",
+                    parse_mode=ParseMode.HTML,
+                )
                 return
             await self._send_early_date_picker(update, is_callback=False)
             return
@@ -1620,16 +1620,14 @@ class LeaveTelegramBot:
             await self._reply_or_edit(update, res.message, kb, True)
 
     async def _post_init(self, app: Application) -> None:
-        # Chỉ đăng ký các lệnh cơ bản trên menu "/" của Telegram, ẩn hoàn toàn lệnh Admin
+        # Chỉ đăng ký các lệnh gọn trên menu "/" của Telegram
         await app.bot.set_my_commands(
             [
-                BotCommand("start", "Mở menu chính"),
-                BotCommand("dangky", "Đăng ký nghỉ phép"),
-                BotCommand("vesom", "Đăng ký xin phép về sớm"),
-                BotCommand("tracuu", "Tra cứu slot nghỉ"),
+                BotCommand("xinoff", "Xin nghỉ phép (DD/MM/YYYY lý do)"),
+                BotCommand("xinvesom", "Xin về sớm (DD/MM/YYYY 16h15 lý do)"),
+                BotCommand("checkslotnghi", "Tra cứu slot nghỉ"),
                 BotCommand("lichcuatoi", "Xem lịch nghỉ của tôi"),
                 BotCommand("huy", "Hủy đơn nghỉ của tôi"),
-                BotCommand("myid", "Xem Telegram ID của bạn"),
             ]
         )
 
@@ -1642,9 +1640,9 @@ class LeaveTelegramBot:
         app.add_handler(CommandHandler("allowdm", self.cmd_allow_dm))
         app.add_handler(CommandHandler("blockdm", self.cmd_block_dm))
         app.add_handler(CommandHandler("dsdm", self.cmd_list_dm))
-        app.add_handler(CommandHandler("dangky", self.cmd_register))
-        app.add_handler(CommandHandler("vesom", self.cmd_early_leave))
-        app.add_handler(CommandHandler("tracuu", self.cmd_lookup))
+        app.add_handler(CommandHandler(["dangky", "xinoff"], self.cmd_register))
+        app.add_handler(CommandHandler(["vesom", "xinvesom"], self.cmd_early_leave))
+        app.add_handler(CommandHandler(["tracuu", "checkslotnghi"], self.cmd_lookup))
         app.add_handler(CommandHandler("huy", self.cmd_cancel))
         app.add_handler(CommandHandler("lichcuatoi", self.cmd_my_leaves))
         app.add_handler(CommandHandler("dsleader", self.cmd_list_leaders))
