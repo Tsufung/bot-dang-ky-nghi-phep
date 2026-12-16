@@ -112,7 +112,7 @@ class TestLeaveService(unittest.TestCase):
         res = self.svc.register_leave(fri, 777, "Đổi Tên Mạo Danh", username="user777", today_override=self.ref_today)
         self.assertTrue(res.ok)
         self.assertIn("Nguyễn Văn Chính Chủ", res.message)
-        self.assertIn("777", res.message)
+        self.assertNotIn("777", res.message)
         st = self.svc.get_day_status(fri)
         self.assertEqual(st.booked[0].user_id, 777)
         self.assertEqual(st.booked[0].full_name, "Nguyễn Văn Chính Chủ")

@@ -802,7 +802,7 @@ class LeaveService:
                         f"📅 Ngày: <b>{format_date_with_weekday(start_date)}</b>\n"
                         f"⏰ Hình thức: <b>{format_leave_type(clean_type)}</b>\n"
                         f"🏷️ Loại ngày: {first_status.restriction_label}\n"
-                        f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}\n"
+                        f"👤 Kỹ thuật: <b>{verified_name}</b>{reason_line}\n"
                         f"📊 Trạng thái slot: <b>{slot_info}</b>"
                     )
                 else:
@@ -812,7 +812,7 @@ class LeaveService:
                         f"⏳ <b>ĐÃ GỬI ĐƠN NGHỈ NHIỀU NGÀY ({num_days} ngày) — CHỜ LEADER DUYỆT</b>\n"
                         f"📆 Các ngày nghỉ: <b>{dates_list_str}</b>\n"
                         f"⏰ Hình thức: <b>Nghỉ {num_days} ngày</b> ({ids_str})\n"
-                        f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}"
+                        f"👤 Kỹ thuật: <b>{verified_name}</b>{reason_line}"
                     )
                 return ActionResult(
                     ok=True,
@@ -935,7 +935,7 @@ class LeaveService:
                     f"⏳ <b>ĐÃ GỬI ĐƠN XIN VỀ SỚM #{rec.id} — CHỜ LEADER DUYỆT</b>\n"
                     f"📅 Ngày: <b>{format_date_with_weekday(d)}</b>\n"
                     f"🏃 Giờ xin về sớm: <b>{clean_time}</b>\n"
-                    f"👤 Kỹ thuật: <b>{verified_name}</b> (🆔 <code>{user_id}</code>){reason_line}"
+                    f"👤 Kỹ thuật: <b>{verified_name}</b>{reason_line}"
                 )
                 return ActionResult(
                     ok=True,
@@ -1024,16 +1024,16 @@ class LeaveService:
                     msg = (
                         f"✅ <b>{doc_title} #{record_id} ĐÃ ĐƯỢC DUYỆT!</b>\n"
                         f"📅 Thời gian: {date_summary}\n"
-                        f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b> (🆔 <code>{updated_rec.user_id}</code>)\n"
-                        f"👑 Người duyệt: <b>{reviewer_name}</b> (🆔 <code>{reviewer_id}</code>)"
+                        f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b>\n"
+                        f"👑 Người duyệt: <b>{reviewer_name}</b>"
                     )
                 else:
                     freed_line = "" if is_early else "\n🔓 Suất nghỉ đã được mở lại cho team."
                     msg = (
                         f"❌ <b>{doc_title} #{record_id} ĐÃ BỊ TỪ CHỐI</b>\n"
                         f"📅 Thời gian: {date_summary}\n"
-                        f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b> (🆔 <code>{updated_rec.user_id}</code>)\n"
-                        f"👑 Người xử lý: <b>{reviewer_name}</b> (🆔 <code>{reviewer_id}</code>){freed_line}"
+                        f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b>\n"
+                        f"👑 Người xử lý: <b>{reviewer_name}</b>{freed_line}"
                     )
                 return ActionResult(
                     ok=True,

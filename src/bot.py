@@ -88,7 +88,7 @@ def _format_day_detail(st: DaySlotStatus) -> str:
         u_tag = f" (@{html.escape(rec.username)})" if rec.username else ""
         r_tag = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
         lines.append(
-            f"  {idx}. <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>] "
+            f"  {idx}. <b>{html.escape(rec.full_name)}</b>{u_tag} "
             f"[{format_leave_type(rec.leave_type, rec.early_time)} • {_status_badge(rec.status)}]{r_tag} [#{rec.id}]"
         )
     return "\n".join(lines)
@@ -202,8 +202,7 @@ class LeaveTelegramBot:
             f"📌 <b>Bot Đăng Ký & Duyệt Lịch Nghỉ Phép (Chỉ hoạt động trong Group)</b>\n"
             f"• <b>Thứ 2, Thứ 6 & Ngày lễ:</b> Tối đa <b>{self.config.max_slots_restricted} suất/ngày</b>, phải đăng ký sớm tối thiểu <b>{self.config.min_advance_days} ngày</b>.\n"
             f"• <b>Các ngày còn lại (Thứ 3, 4, 5...):</b> Đăng ký bình thường, <b>không ràng buộc trước {self.config.min_advance_days} ngày</b>.\n"
-            f"• <b>Quy trình:</b> Kỹ thuật đăng ký → ⏳ Chờ duyệt → Leader bấm <b>✅ Duyệt</b> hoặc <b>❌ Từ chối</b>.\n"
-            f"• 🔒 Định danh chính chủ theo Telegram ID (<code>{user_id}</code>).\n\n"
+            f"• <b>Quy trình:</b> Kỹ thuật đăng ký → ⏳ Chờ duyệt → Leader bấm <b>✅ Duyệt</b> hoặc <b>❌ Từ chối</b>.\n\n"
             f"{basic_cmds}"
             f"{leader_block}"
         )
@@ -1176,7 +1175,7 @@ class LeaveTelegramBot:
                 reason = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
                 lines.append(
                     f"• <b>#{rec.id}</b> | <b>{format_date_with_weekday(rec.leave_date)}</b> ({format_leave_type(rec.leave_type, rec.early_time)})\n"
-                    f"   👤 <b>{html.escape(rec.full_name)}</b> [ID: <code>{rec.user_id}</code>]{reason}"
+                    f"   👤 <b>{html.escape(rec.full_name)}</b>{reason}"
                 )
                 rows.append(
                     [
@@ -1209,7 +1208,7 @@ class LeaveTelegramBot:
                     u_tag = f" (@{html.escape(rec.username)})" if rec.username else ""
                     reason = f" — <i>{html.escape(rec.reason)}</i>" if rec.reason else ""
                     lines.append(
-                        f"   • <b>{html.escape(rec.full_name)}</b>{u_tag} [ID: <code>{rec.user_id}</code>] "
+                        f"   • <b>{html.escape(rec.full_name)}</b>{u_tag} "
                         f"[{format_leave_type(rec.leave_type, rec.early_time)} • {_status_badge(rec.status)}]{reason} [#{rec.id}]"
                     )
 
@@ -1511,13 +1510,25 @@ class LeaveTelegramBot:
             approve = data.startswith("approve:")
             rec_id = int(data.split(":", 1)[1])
             res = self.service.review_leave(rec_id, approve=approve, reviewer_id=uid, reviewer_name=member.display_name)
-            kb = InlineKeyboardMarkup(
-                [
-                    [InlineKeyboardButton("⏳ Xem đơn chờ duyệt khác", callback_data="menu:pending")],
-                    [InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")],
-                ]
-            )
-            await self._reply_or_edit(update, res.message, kb, True)
+            # Clear inline buttons on the original card so it stays preserved in the group
+            try:
+                await query.edit_message_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            # Post a new visible announcement message in the group (never overwritten by menu navigation)
+            mention_line = ""
+            if res.record:
+                u_ref = (
+                    f"@{html.escape(res.record.username)}"
+                    if res.record.username
+                    else f'<a href="tg://user?id={res.record.user_id}">{html.escape(res.record.full_name)}</a>'
+                )
+                mention_line = f"\n📣 Thông báo: {u_ref}"
+            if update.effective_chat:
+                await update.effective_chat.send_message(
+                    f"{res.message}{mention_line}",
+                    parse_mode=ParseMode.HTML,
+                )
         elif data.startswith("view:"):
             d = date.fromisoformat(data.split(":", 1)[1])
             st = self.service.get_day_status(d)
