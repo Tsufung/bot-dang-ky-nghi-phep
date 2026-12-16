@@ -289,6 +289,20 @@ class LeaveTelegramBot:
         uid, full_name, username = _display_name(update)
         self.service.log_interaction(uid, full_name, username, chat.id, str(chat.type), action_label)
 
+        if chat.type == ChatType.PRIVATE:
+            # Chỉ cho phép Admin (OWNER), Leader (LEADER) hoặc user được cấp /allowdm chat riêng!
+            if self.service.can_use_dm(uid, self.config.owner_ids, self.config.leader_ids):
+                return True
+            msg = (
+                "🚫 <b>Bot chỉ hoạt động trong Group chung, không hỗ trợ chat riêng!</b>\n"
+                "Vui lòng vào Group và dùng lệnh <code>/xinoff</code>, <code>/xinvesom</code>, <code>/checkslotnghi</code>."
+            )
+            if update.callback_query:
+                await update.callback_query.answer("Bot chỉ dùng trong Group chung!", show_alert=True)
+            elif update.effective_message:
+                await update.effective_message.reply_text(msg, parse_mode=ParseMode.HTML)
+            return False
+
         if chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
             if self.config.allowed_group_ids and chat.id not in self.config.allowed_group_ids:
                 if update.callback_query:
@@ -302,7 +316,6 @@ class LeaveTelegramBot:
             self.service.set_setting("notify_group_id", str(chat.id))
             return True
 
-        # Cho phép tất cả thành viên dùng chat riêng (DM) để thao tác chọn lịch/giờ riêng tư, không spam Group!
         return True
 
     def _resolve_target_user_id(
@@ -452,7 +465,15 @@ class LeaveTelegramBot:
         uid, full_name, username = _display_name(update)
         member = self.service.sync_member(uid, full_name, username)
         if chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
-            await self._send_dm_redirect(update, context, "menu", "📝 Mở menu đăng ký riêng tư")
+            await update.effective_message.reply_text(
+                "📌 <b>Lệnh nhanh trong Group:</b>\n"
+                "• <code>/xinoff DD/MM/YYYY [lý do]</code> — Xin nghỉ phép\n"
+                "• <code>/xinvesom DD/MM/YYYY 16h15 [lý do]</code> — Xin về sớm\n"
+                "• <code>/checkslotnghi [DD/MM/YYYY]</code> — Tra cứu slot nghỉ\n"
+                "• <code>/lichcuatoi</code> — Xem lịch nghỉ của tôi\n"
+                "• <code>/huy DD/MM/YYYY</code> — Hủy đơn nghỉ",
+                parse_mode=ParseMode.HTML,
+            )
             return
         payload = (context.args[0].lower() if context.args else "")
         if payload == "reg":
@@ -649,11 +670,12 @@ class LeaveTelegramBot:
             kb_rows.append(
                 [InlineKeyboardButton(f"✅ Đăng ký nghỉ {format_date_vi(d)}", callback_data=f"askdur:{d.isoformat()}")]
             )
-        kb_rows.append([InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")])
+        if not self._is_group_chat(update):
+            kb_rows.append([InlineKeyboardButton("🏠 Menu chính", callback_data="menu:home")])
         await update.effective_message.reply_text(
             _format_day_detail(st),
             parse_mode=ParseMode.HTML,
-            reply_markup=InlineKeyboardMarkup(kb_rows),
+            reply_markup=InlineKeyboardMarkup(kb_rows) if kb_rows else None,
         )
 
     async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -673,7 +695,9 @@ class LeaveTelegramBot:
             return
         res = self.service.cancel_leave_by_user(d, uid)
         await update.effective_message.reply_text(
-            res.message, parse_mode=ParseMode.HTML, reply_markup=self._main_menu_kb(uid)
+            res.message,
+            parse_mode=ParseMode.HTML,
+            reply_markup=None if self._is_group_chat(update) else self._main_menu_kb(uid),
         )
 
     async def cmd_my_leaves(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -872,16 +896,34 @@ class LeaveTelegramBot:
         await self._send_members_list(update, is_callback=False)
 
     # ==================== INLINE UI VIEWS ====================
+    def _is_group_chat(self, update: Update) -> bool:
+        chat = update.effective_chat
+        return bool(chat and chat.type in (ChatType.GROUP, ChatType.SUPERGROUP))
+
+    def _filter_group_kb(
+        self, update: Update, reply_markup: InlineKeyboardMarkup | None
+    ) -> InlineKeyboardMarkup | None:
+        """Trong Group: tự động ẩn nút 'Menu chính' để giữ Group gọn gàng, dùng /lenh trực tiếp."""
+        if not reply_markup or not self._is_group_chat(update):
+            return reply_markup
+        filtered_rows = []
+        for row in reply_markup.inline_keyboard:
+            kept = [btn for btn in row if btn.callback_data != "menu:home"]
+            if kept:
+                filtered_rows.append(kept)
+        return InlineKeyboardMarkup(filtered_rows) if filtered_rows else None
+
     async def _reply_or_edit(
-        self, update: Update, text: str, reply_markup: InlineKeyboardMarkup, is_callback: bool
+        self, update: Update, text: str, reply_markup: InlineKeyboardMarkup | None, is_callback: bool
     ) -> None:
+        kb = self._filter_group_kb(update, reply_markup)
         if is_callback and update.callback_query:
             await update.callback_query.edit_message_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=reply_markup
+                text, parse_mode=ParseMode.HTML, reply_markup=kb
             )
         else:
             await update.effective_message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=reply_markup
+                text, parse_mode=ParseMode.HTML, reply_markup=kb
             )
 
     async def _send_leave_type_picker(self, update: Update, is_callback: bool) -> None:

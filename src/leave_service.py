@@ -407,7 +407,7 @@ class LeaveService:
         )
 
     def can_use_dm(self, user_id: int, owner_ids: set[int], env_leader_ids: set[int]) -> bool:
-        if self.get_effective_role(user_id, owner_ids, env_leader_ids) == "OWNER":
+        if self.get_effective_role(user_id, owner_ids, env_leader_ids) in ("OWNER", "LEADER"):
             return True
         with self._connect() as conn:
             row = conn.execute("SELECT allow_dm FROM members WHERE user_id = ?", (user_id,)).fetchone()
