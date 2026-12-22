@@ -10,7 +10,15 @@ import time
 import traceback
 from datetime import date, timedelta
 
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeAllChatAdministrators,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeDefault,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ChatType, ParseMode
 from telegram.error import BadRequest
 from telegram.ext import (
@@ -884,11 +892,28 @@ class LeaveTelegramBot:
         members_cnt = len(self.service.list_members())
         pending_cnt = len(self.service.get_pending_leaves())
         mirror_txt = "BẬT" if self._is_mirror_all_enabled() else "TẮT"
+        privacy_line = (
+            "🟢 Đã tắt Privacy (Nhận mọi lệnh ngắn)"
+            if me.can_read_all_group_messages
+            else "⚠️ Đang BẬT Privacy (Cần cấp quyền Admin cho bot trong Group có nhiều bot)"
+        )
+        group_diag = "Chưa ghi nhận Group ID"
+        gid = self._get_notify_group_id()
+        if gid is not None:
+            try:
+                chat_obj = await context.bot.get_chat(gid)
+                cm = await context.bot.get_chat_member(gid, me.id)
+                group_diag = f"{html.escape(chat_obj.title or str(gid))} (<code>{gid}</code>) — Quyền bot: <b>{html.escape(cm.status)}</b>"
+            except Exception as exc:
+                group_diag = f"<code>{gid}</code> — ⚠️ Không truy cập được ({html.escape(str(exc)[:80])})"
+
         text = (
             f"💓 <b>TRẠNG THÁI VẬN HÀNH BOT (@{html.escape(me.username or 'bot')})</b>\n"
             f"• Kết nối Telegram API: <b>🟢 Online ({ping_ms:.0f} ms)</b>\n"
             f"• Uptime tiến trình: <b>{self.reporter.uptime_str()}</b>\n"
             f"• Watchdog heartbeat gần nhất: <b>{hb_age:.0f}s trước</b>\n"
+            f"• Chế độ Privacy (@BotFather): <b>{privacy_line}</b>\n"
+            f"• Trạng thái trong Group: {group_diag}\n"
             f"• Nhân sự đã ghi nhận: <b>{members_cnt} người</b> • Đơn chờ duyệt: <b>{pending_cnt}</b>\n"
             f"• File log: <code>{html.escape(self.reporter.log_file_path)}</code> (<b>{self.reporter.log_file_size_kb()} KB</b>)\n"
             f"• Chế độ đẩy live toàn bộ thao tác (<code>/mirrorlog</code>): <b>{mirror_txt}</b>"
@@ -1904,21 +1929,46 @@ class LeaveTelegramBot:
 
     async def _post_init(self, app: Application) -> None:
         write_heartbeat(self.config.heartbeat_path)
-        # Chỉ đăng ký các lệnh gọn trên menu "/" của Telegram
-        await app.bot.set_my_commands(
-            [
-                BotCommand("xinoff", "Xin nghỉ phép (DD/MM/YYYY lý do)"),
-                BotCommand("xinvesom", "Xin về sớm (DD/MM/YYYY 16h15 lý do)"),
-                BotCommand("checkslotnghi", "Tra cứu slot nghỉ"),
-                BotCommand("lichcuatoi", "Xem lịch nghỉ của tôi"),
-                BotCommand("huy", "Hủy đơn nghỉ của tôi"),
-            ]
-        )
+        group_cmds = [
+            BotCommand("xinoff", "Xin nghỉ phép (DD/MM/YYYY lý do)"),
+            BotCommand("xinvesom", "Xin về sớm (DD/MM/YYYY 16h15 lý do)"),
+            BotCommand("checkslotnghi", "Tra cứu slot nghỉ"),
+            BotCommand("lichcuatoi", "Xem lịch nghỉ của tôi"),
+            BotCommand("huy", "Hủy đơn nghỉ của tôi"),
+        ]
+        # Đăng ký lệnh rõ ràng cho cả Group & Admin Group để Telegram tự gắn @createoffbot khi có nhiều bot
+        for scope in (
+            BotCommandScopeDefault(),
+            BotCommandScopeAllGroupChats(),
+            BotCommandScopeAllChatAdministrators(),
+        ):
+            await app.bot.set_my_commands(group_cmds, scope=scope)
+
         me = await app.bot.get_me()
+        group_status_note = ""
+        gid = self._get_notify_group_id()
+        if gid is not None:
+            try:
+                chat_obj = await app.bot.get_chat(gid)
+                cm = await app.bot.get_chat_member(gid, me.id)
+                warn = ""
+                if cm.status != "administrator" and not me.can_read_all_group_messages:
+                    warn = (
+                        "\n⚠️ <b>Lưu ý quan trọng:</b> Group có nhiều bot mà <b>@createoffbot chưa là Admin</b> và đang bật Privacy Mode "
+                        "nên Telegram chỉ gửi lệnh không có <code>@createoffbot</code> cho bot vừa nhắn cuối cùng! "
+                        "Hãy <b>cấp quyền Admin cho @createoffbot trong Group</b> để gõ <code>/xinvesom</code> không cần đuôi @."
+                    )
+                group_status_note = (
+                    f"\n• Group gắn kết: <b>{html.escape(chat_obj.title or str(gid))}</b> (Quyền bot: <b>{html.escape(cm.status)}</b>){warn}"
+                )
+            except Exception as exc:
+                group_status_note = f"\n• Group <code>{gid}</code>: ⚠️ Không đọc được trạng thái ({html.escape(str(exc)[:80])})"
+
         logger.info(
-            "Đã kết nối Telegram thành công: @%s (id=%s), log_file=%s",
+            "Đã kết nối Telegram thành công: @%s (id=%s, read_all_group=%s), log_file=%s",
             me.username,
             me.id,
+            me.can_read_all_group_messages,
             self.config.log_file_path,
         )
         self._watchdog_task = asyncio.create_task(self._watchdog_loop(app))
@@ -1927,7 +1977,8 @@ class LeaveTelegramBot:
             self._admin_chat_ids(),
             (
                 f"🟢 <b>[BOT ĐĂNG KÝ NGHỈ PHÉP ĐÃ KHỞI ĐỘNG]</b>\n"
-                f"• Bot: <b>@{html.escape(me.username or 'createoffbot')}</b>\n"
+                f"• Bot: <b>@{html.escape(me.username or 'createoffbot')}</b>"
+                f"{group_status_note}\n"
                 f"• File log: <code>{html.escape(self.config.log_file_path)}</code>\n"
                 f"• Lệnh Admin: <code>/logfile</code> (tải file log), <code>/health</code> (kiểm tra kết nối), <code>/admin</code>"
             ),
