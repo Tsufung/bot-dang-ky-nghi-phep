@@ -25,6 +25,11 @@ Bot Telegram dành cho **đội Kỹ thuật & Leader** để đăng ký nghỉ 
 - `/xoale DD/MM/YYYY` — Xóa ngày lễ tùy chỉnh
 - `/huyho MãĐơn` — Hủy hộ suất nghỉ của thành viên theo mã đơn `[#ID]`
 
+### Lệnh dành riêng cho Admin / Chủ Bot (`OWNER` — dùng trong DM `/admin`)
+- `/logfile` (hoặc `/log`) — Xem 25 dòng log mới nhất và tải file `leave_bot.log` trực tiếp về Telegram
+- `/health` — Kiểm tra ping kết nối Telegram API, uptime, heartbeat watchdog và dung lượng file log
+- `/mirrorlog on|off` — Bật/tắt chế độ đẩy trực tiếp mọi thao tác của user về chat Admin
+
 ## 3. Cài đặt & Chạy Local
 ```bash
 cd BotDangKyNghiPhep

@@ -1,5 +1,17 @@
 # CHANGELOG — BotDangKyNghiPhep
 
+## [1.7.0] - 2026-12-22
+### Added
+- **File log xoay vòng lưu bền vững (`src/admin_logger.py`):** Ghi toàn bộ thao tác người dùng, phản hồi của bot (`[BOT_REPLY]`), trạng thái kết nối và lỗi hệ thống ra `/app/data/logs/leave_bot.log` (`RotatingFileHandler`, tối đa `2 MB × 5` bản lưu).
+- **Đẩy log phản hồi & file log trực tiếp về Bot của Admin (`OWNER`):**
+  - Tự động gửi thông báo về DM của Admin khi bot khởi động/phục hồi, có đơn xin nghỉ/về sớm mới, khi Leader duyệt/từ chối đơn, và tự động đính kèm file `leave_bot.log` ngay khi phát sinh bất kỳ lỗi runtime nào (`on_error`).
+  - Hỗ trợ tùy chọn `ADMIN_LOG_BOT_TOKEN` & `ADMIN_LOG_CHAT_IDS` nếu muốn đẩy log qua một con bot Admin độc lập (mặc định gửi thẳng vào DM Chủ Bot trên chính bot này).
+  - Thêm lệnh Admin: `/logfile` (tải file `leave_bot.log` + xem 25 dòng cuối), `/health` (đo ping Telegram API, uptime, dung lượng log), `/mirrorlog on|off` (bật/tắt đẩy trực tiếp mọi thao tác người dùng về Admin), cùng nút bấm nhanh trong `/admin`.
+- **Cơ chế chống treo Polling dài ngày (`Watchdog` + Docker `HEALTHCHECK`):** Kiểm tra kết nối `get_me()` và trạng thái `Updater` mỗi 60s, cập nhật `heartbeat.ts` và tự động thoát để container tự khởi động lại nếu kết nối mạng bị treo sau nhiều ngày chạy liên tục.
+### Fixed
+- Bổ sung `html.escape` toàn bộ tên hiển thị và lý do nghỉ trong `src/leave_service.py` để tránh lỗi `Can't parse entities` khi người dùng nhập ký tự `<`, `>`, `&` (ví dụ `16h -> 17h30`).
+- Khắc phục bước nhập lý do nghỉ trong Group khi Telegram bật Privacy Mode (`can_read_all_group_messages: false`): bổ sung nút chọn nhanh lý do 1 chạm và hướng dẫn `Reply` trực tiếp nếu muốn gõ lý do tùy chỉnh.
+
 ## [1.6.0] - 2026-12-16
 ### Added
 - Thêm tính năng **Đăng ký xin phép về sớm** (`EARLY_LEAVE`) với lệnh `/vesom [DD/MM/YYYY] HH:MM [lý do]` và nút **🏃 Xin phép về sớm** ngay trên menu chính (chọn nhanh Ngày → Giờ về → Lý do).

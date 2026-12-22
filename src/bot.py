@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import calendar
 import html
 import logging
+import os
 import re
+import time
+import traceback
 from datetime import date, timedelta
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatType, ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -16,15 +21,13 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
+from telegram.request import HTTPXRequest
 
+from .admin_logger import AdminLogReporter, setup_persistent_logging, write_heartbeat
 from .config import BotConfig, load_config
 from .holidays_vn import format_date_vi, format_date_with_weekday, parse_user_date
 from .leave_service import DaySlotStatus, LeaveRecord, LeaveService, format_leave_type
 
-logging.basicConfig(
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    level=logging.INFO,
-)
 logger = logging.getLogger("leave_bot")
 
 
@@ -98,9 +101,21 @@ class LeaveTelegramBot:
     def __init__(self, config: BotConfig, service: LeaveService) -> None:
         self.config = config
         self.service = service
+        self.reporter = AdminLogReporter(
+            log_file_path=config.log_file_path,
+            heartbeat_path=config.heartbeat_path,
+            admin_bot_token=config.admin_log_bot_token,
+        )
+        self._watchdog_task: asyncio.Task | None = None
         # Per-user calendar multi-select & text reason state:
         # uid -> {"leave_type": str, "dates": set[date], "chat_id": int, "awaiting_reason": bool, "year": int, "month": int}
         self._pending_selections: dict[int, dict] = {}
+
+    def _admin_chat_ids(self) -> set[int]:
+        return set(self.config.admin_log_chat_ids) | self.service.get_owner_ids(self.config.owner_ids)
+
+    def _is_mirror_all_enabled(self) -> bool:
+        return self.service.get_setting("mirror_admin_log", "0") == "1"
 
     def get_role(self, user_id: int) -> str:
         return self.service.get_effective_role(
@@ -167,6 +182,11 @@ class LeaveTelegramBot:
 
         # Fallback: gửi ngay trong chat hiện tại (Group hoặc khi chưa có group_id)
         await self._reply_or_edit(update, group_msg, self._approval_kb(res.record_id), is_callback)
+        await self.reporter.push_to_admins(
+            context.bot,
+            self._admin_chat_ids(),
+            f"📩 <b>[LOG PHẢN HỒI ĐƠN MỚI #{res.record_id}]</b>\n{res.message}",
+        )
 
     def _approval_kb(self, record_id: int) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
@@ -204,6 +224,10 @@ class LeaveTelegramBot:
     def _admin_menu_kb(self) -> InlineKeyboardMarkup:
         return InlineKeyboardMarkup(
             [
+                [
+                    InlineKeyboardButton("📄 Tải File Log", callback_data="menu:logfile"),
+                    InlineKeyboardButton("💓 Trạng thái Bot", callback_data="menu:health"),
+                ],
                 [
                     InlineKeyboardButton("👥 Danh sách User", callback_data="menu:members"),
                     InlineKeyboardButton("🕵️ Log tương tác", callback_data="menu:logs"),
@@ -261,8 +285,12 @@ class LeaveTelegramBot:
                 parse_mode=ParseMode.HTML,
             )
             return
+        mirror_state = "ĐANG BẬT" if self._is_mirror_all_enabled() else "ĐANG TẮT"
         admin_text = (
             "👑 <b>Bảng Lệnh Quản Trị Chủ Bot (Admin/Owner — Chỉ hiển thị trong DM):</b>\n"
+            "  – <code>/logfile</code> : Xuất & gửi file log hệ thống về chat Admin\n"
+            "  – <code>/health</code> : Kiểm tra trạng thái sống, ping Telegram & dung lượng log\n"
+            f"  – <code>/mirrorlog on|off</code> : Đẩy trực tiếp mọi thao tác về Admin (Hiện: <b>{mirror_state}</b>)\n"
             "  – <code>/setleader ID</code> (hoặc reply): Cấp quyền Leader duyệt đơn\n"
             "  – <code>/unsetleader ID</code> (hoặc reply): Hạ quyền Leader\n"
             "  – <code>/allowdm ID</code> (hoặc reply): Cho phép user chat riêng với Bot\n"
@@ -288,6 +316,28 @@ class LeaveTelegramBot:
 
         uid, full_name, username = _display_name(update)
         self.service.log_interaction(uid, full_name, username, chat.id, str(chat.type), action_label)
+        logger.info(
+            "[USER_ACTION] chat=%s(%s) user=%s(@%s, id=%s) action=%s",
+            chat.id,
+            chat.type,
+            full_name,
+            username,
+            uid,
+            action_label,
+        )
+        if self._is_mirror_all_enabled() and not self.is_owner(uid):
+            bot_ref = update.get_bot()
+            asyncio.create_task(
+                self.reporter.push_to_admins(
+                    bot_ref,
+                    self._admin_chat_ids(),
+                    (
+                        f"📡 <b>[LOG TƯƠNG TÁC]</b> <code>{html.escape(str(chat.type))}</code>\n"
+                        f"• User: <b>{html.escape(full_name)}</b> (<code>{uid}</code>)\n"
+                        f"• Thao tác: <code>{html.escape(action_label)}</code>"
+                    ),
+                )
+            )
 
         if chat.type == ChatType.PRIVATE:
             # Chỉ cho phép Admin (OWNER), Leader (LEADER) hoặc user được cấp /allowdm chat riêng!
@@ -635,16 +685,12 @@ class LeaveTelegramBot:
             reason=reason,
         )
         if res.ok and res.record_id is not None:
-            await update.effective_message.reply_text(
-                f"{res.message}\n\n{self._leader_mentions_line()}",
-                parse_mode=ParseMode.HTML,
-                reply_markup=self._approval_kb(res.record_id),
-            )
+            await self._publish_submission(update, context, res, is_callback=False)
         else:
             await update.effective_message.reply_text(
                 res.message,
                 parse_mode=ParseMode.HTML,
-                reply_markup=self._main_menu_kb(uid),
+                reply_markup=None if self._is_group_chat(update) else self._main_menu_kb(uid),
             )
 
     async def cmd_lookup(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -794,6 +840,81 @@ class LeaveTelegramBot:
         )
         await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML)
 
+    async def cmd_logfile(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Xuất và gửi trực tiếp file log xoay vòng về chat của Admin (Owner)."""
+        if not await self._guard_group(update, "/logfile"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            return
+        await self._send_logfile_to_admin(update, context, is_callback=False)
+
+    async def _send_logfile_to_admin(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, is_callback: bool
+    ) -> None:
+        summary_html = self.reporter.format_tail_html(lines=25)
+        await self._reply_or_edit(update, summary_html, self._admin_menu_kb(), is_callback)
+        log_path = self.reporter.log_file_path
+        chat = update.effective_chat
+        if chat and log_path and os.path.exists(log_path) and os.path.getsize(log_path) > 0:
+            with open(log_path, "rb") as f:
+                await context.bot.send_document(
+                    chat_id=chat.id,
+                    document=f,
+                    filename=os.path.basename(log_path) or "leave_bot.log",
+                    caption=f"📄 File log đầy đủ ({self.reporter.log_file_size_kb()} KB)",
+                )
+
+    async def cmd_health(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Kiểm tra trạng thái hoạt động, ping Telegram API và dung lượng DB/Log."""
+        if not await self._guard_group(update, "/health"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.can_approve(uid):
+            return
+        await self._send_health_status(update, context, is_callback=False)
+
+    async def _send_health_status(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE, is_callback: bool
+    ) -> None:
+        t0 = time.perf_counter()
+        me = await context.bot.get_me()
+        ping_ms = (time.perf_counter() - t0) * 1000.0
+        hb_age = max(0.0, time.time() - self.reporter.last_ok_poll_at)
+        members_cnt = len(self.service.list_members())
+        pending_cnt = len(self.service.get_pending_leaves())
+        mirror_txt = "BẬT" if self._is_mirror_all_enabled() else "TẮT"
+        text = (
+            f"💓 <b>TRẠNG THÁI VẬN HÀNH BOT (@{html.escape(me.username or 'bot')})</b>\n"
+            f"• Kết nối Telegram API: <b>🟢 Online ({ping_ms:.0f} ms)</b>\n"
+            f"• Uptime tiến trình: <b>{self.reporter.uptime_str()}</b>\n"
+            f"• Watchdog heartbeat gần nhất: <b>{hb_age:.0f}s trước</b>\n"
+            f"• Nhân sự đã ghi nhận: <b>{members_cnt} người</b> • Đơn chờ duyệt: <b>{pending_cnt}</b>\n"
+            f"• File log: <code>{html.escape(self.reporter.log_file_path)}</code> (<b>{self.reporter.log_file_size_kb()} KB</b>)\n"
+            f"• Chế độ đẩy live toàn bộ thao tác (<code>/mirrorlog</code>): <b>{mirror_txt}</b>"
+        )
+        uid, _, _ = _display_name(update)
+        kb = self._admin_menu_kb() if self.is_owner(uid) else None
+        await self._reply_or_edit(update, text, kb, is_callback)
+
+    async def cmd_mirror_log(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        if not await self._guard_group(update, "/mirrorlog"):
+            return
+        uid, _, _ = _display_name(update)
+        if not self.is_owner(uid):
+            return
+        arg = (context.args[0].lower() if context.args else "").strip()
+        if arg in ("on", "1", "bat", "true"):
+            self.service.set_setting("mirror_admin_log", "1")
+            state_msg = "🟢 <b>ĐÃ BẬT</b> đẩy trực tiếp mọi thao tác người dùng về chat Admin."
+        elif arg in ("off", "0", "tat", "false"):
+            self.service.set_setting("mirror_admin_log", "0")
+            state_msg = "⚪ <b>ĐÃ TẮT</b> đẩy thao tác thường (vẫn tự động gửi đơn mới, duyệt đơn, khởi động và cảnh báo lỗi + file log)."
+        else:
+            cur = "ĐANG BẬT" if self._is_mirror_all_enabled() else "ĐANG TẮT"
+            state_msg = f"ℹ️ Chế độ mirror log hiện tại: <b>{cur}</b>.\nDùng <code>/mirrorlog on</code> hoặc <code>/mirrorlog off</code>."
+        await update.effective_message.reply_text(state_msg, parse_mode=ParseMode.HTML)
+
     async def cmd_interactions(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not await self._guard_group(update, "/tuongtac"):
             return
@@ -917,11 +1038,26 @@ class LeaveTelegramBot:
         self, update: Update, text: str, reply_markup: InlineKeyboardMarkup | None, is_callback: bool
     ) -> None:
         kb = self._filter_group_kb(update, reply_markup)
+        chat = update.effective_chat
+        uid, full_name, _ = _display_name(update) if update.effective_user else (0, "unknown", "")
+        action_src = update.callback_query.data if (is_callback and update.callback_query) else (update.effective_message.text if update.effective_message else "")
+        self.reporter.record_bot_reply(
+            chat.id if chat else 0,
+            str(chat.type) if chat else "",
+            uid,
+            full_name,
+            action_src or "reply",
+            text,
+        )
         if is_callback and update.callback_query:
-            await update.callback_query.edit_message_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=kb
-            )
-        else:
+            try:
+                await update.callback_query.edit_message_text(
+                    text, parse_mode=ParseMode.HTML, reply_markup=kb
+                )
+            except BadRequest as exc:
+                if "Message is not modified" not in str(exc):
+                    raise
+        elif update.effective_message:
             await update.effective_message.reply_text(
                 text, parse_mode=ParseMode.HTML, reply_markup=kb
             )
@@ -1094,13 +1230,20 @@ class LeaveTelegramBot:
         else:
             summary = f"{len(selected_dates)} ngày: " + ", ".join(format_date_vi(d) for d in selected_dates)
         text = (
-            f"📝 <b>BƯỚC 3/3 — NHẬP LÝ DO NGHỈ PHÉP</b>\n"
+            f"📝 <b>BƯỚC 3/3 — CHỌN HOẶC NHẬP LÝ DO NGHỈ PHÉP</b>\n"
             f"📌 Ngày đã chọn: <b>{summary}</b>\n\n"
-            f"👉 Vui lòng <b>nhắn trực tiếp lý do nghỉ</b> vào khung chat để gửi đơn cho Leader duyệt.\n"
-            f"<i>(Hoặc bấm nút bên dưới nếu không cần ghi lý do)</i>"
+            f"👉 Bấm chọn nhanh lý do bên dưới, hoặc <b>BẤM TRẢ LỜI (Reply) tin nhắn này</b> để gõ lý do tùy ý:"
         )
         kb = InlineKeyboardMarkup(
             [
+                [
+                    InlineKeyboardButton("🏠 Việc gia đình", callback_data="calsubmit_reason:r1"),
+                    InlineKeyboardButton("🏥 Khám bệnh / Sức khỏe", callback_data="calsubmit_reason:r2"),
+                ],
+                [
+                    InlineKeyboardButton("✈️ Về quê / Phép năm", callback_data="calsubmit_reason:r3"),
+                    InlineKeyboardButton("📌 Việc cá nhân", callback_data="calsubmit_reason:r4"),
+                ],
                 [InlineKeyboardButton("✅ Gửi ngay (Không ghi lý do)", callback_data="calsubmit_noreason")],
                 [InlineKeyboardButton("⬅️ Quay lại chọn ngày", callback_data="calback")],
             ]
@@ -1435,18 +1578,25 @@ class LeaveTelegramBot:
             else:
                 await self._send_leave_type_picker(update, True)
             return
-        if data == "calsubmit_noreason":
+        if data == "calsubmit_noreason" or data.startswith("calsubmit_reason:"):
             await query.answer()
             state = self._pending_selections.pop(uid, None)
             if not state or not state.get("dates"):
                 await self._send_leave_type_picker(update, True)
                 return
+            quick_reasons = {
+                "r1": "Việc gia đình",
+                "r2": "Khám bệnh / Sức khỏe",
+                "r3": "Về quê / Phép năm",
+                "r4": "Việc cá nhân",
+            }
+            rcode = data.split(":", 1)[1] if ":" in data else ""
             res = self.service.register_leave_dates(
                 dates=sorted(state["dates"]),
                 user_id=uid,
                 full_name=full_name,
                 username=username,
-                reason="",
+                reason=quick_reasons.get(rcode, ""),
                 leave_type=state.get("leave_type", "FULL"),
             )
             if res.ok and res.record_id is not None:
@@ -1596,6 +1746,16 @@ class LeaveTelegramBot:
                 await self._send_interaction_logs(update, True)
             else:
                 await query.answer("🔒 Chỉ dành cho Owner (Chủ Bot)!", show_alert=True)
+        elif data == "menu:logfile":
+            if self.is_owner(uid):
+                await self._send_logfile_to_admin(update, context, True)
+            else:
+                await query.answer("🔒 Chỉ dành cho Owner (Chủ Bot)!", show_alert=True)
+        elif data == "menu:health":
+            if self.can_approve(uid):
+                await self._send_health_status(update, context, True)
+            else:
+                await query.answer("🔒 Chỉ dành cho Owner / Leader!", show_alert=True)
         elif data.startswith("reg:"):
             d = date.fromisoformat(data.split(":", 1)[1])
             res = self.service.register_leave(d, uid, full_name, username=username)
@@ -1636,6 +1796,11 @@ class LeaveTelegramBot:
                     f"{res.message}{mention_line}",
                     parse_mode=ParseMode.HTML,
                 )
+            await self.reporter.push_to_admins(
+                context.bot,
+                self._admin_chat_ids(),
+                f"📋 <b>[LOG XỬ LÝ ĐƠN #{rec_id}]</b>\n{res.message}",
+            )
         elif data.startswith("view:"):
             d = date.fromisoformat(data.split(":", 1)[1])
             st = self.service.get_day_status(d)
@@ -1661,7 +1826,84 @@ class LeaveTelegramBot:
             )
             await self._reply_or_edit(update, res.message, kb, True)
 
+    async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Ghi toàn bộ lỗi vào file log xoay vòng, phản hồi gọn cho người dùng và đẩy file log về Admin."""
+        err = context.error
+        tb_str = "".join(traceback.format_exception(type(err), err, err.__traceback__)) if err else "Unknown error"
+        logger.error("[UNHANDLED_ERROR] %s\n%s", err, tb_str)
+
+        user_info = "N/A"
+        chat_info = "N/A"
+        if isinstance(update, Update):
+            if update.effective_user:
+                u = update.effective_user
+                user_info = f"{u.full_name} (@{u.username or ''}, id={u.id})"
+            if update.effective_chat:
+                c = update.effective_chat
+                chat_info = f"{c.id} ({c.type})"
+            try:
+                if update.callback_query:
+                    await update.callback_query.answer("⚠️ Đã xảy ra lỗi tạm thời, vui lòng thử lại!", show_alert=True)
+                elif update.effective_message:
+                    await update.effective_message.reply_text(
+                        "⚠️ Bot gặp sự cố tạm thời khi xử lý yêu cầu và đã tự động gửi log báo Admin kiểm tra."
+                    )
+            except Exception:
+                pass
+
+        short_tb = html.escape(tb_str[-1500:])
+        alert_html = (
+            f"🚨 <b>[CẢNH BÁO LỖI BOT NGHỈ PHÉP]</b>\n"
+            f"• Chat: <code>{html.escape(chat_info)}</code>\n"
+            f"• User: <code>{html.escape(user_info)}</code>\n"
+            f"• Lỗi: <code>{html.escape(str(err))}</code>\n\n"
+            f"<pre>{short_tb}</pre>"
+        )
+        await self.reporter.push_to_admins(
+            context.bot,
+            self._admin_chat_ids(),
+            alert_html,
+            attach_log_file=True,
+            rate_limit_error=True,
+        )
+
+    async def _watchdog_loop(self, app: Application) -> None:
+        """Kiểm tra kết nối Telegram Polling định kỳ mỗi 60s; nếu treo quá 3 lần liên tiếp sẽ thoát để Docker tự restart."""
+        consecutive_failures = 0
+        while True:
+            try:
+                await asyncio.wait_for(app.bot.get_me(), timeout=12.0)
+                updater_ok = bool(app.updater and app.updater.running)
+                if not updater_ok:
+                    raise RuntimeError("Telegram Updater polling loop is no longer running")
+                self.reporter.last_ok_poll_at = time.time()
+                write_heartbeat(self.config.heartbeat_path)
+                consecutive_failures = 0
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                consecutive_failures += 1
+                logger.warning(
+                    "[WATCHDOG] Kiểm tra kết nối thất bại (%d/3): %s",
+                    consecutive_failures,
+                    exc,
+                )
+                if consecutive_failures >= 3:
+                    logger.critical("[WATCHDOG] Polling bị treo quá 3 chu kỳ liên tiếp -> thoát tiến trình để Docker tự khởi động lại!")
+                    try:
+                        await self.reporter.push_to_admins(
+                            app.bot,
+                            self._admin_chat_ids(),
+                            f"🔄 <b>[WATCHDOG AUTO-RESTART]</b> Phát hiện kết nối Polling treo ({html.escape(str(exc))}). Đang tự động khởi động lại container...",
+                            attach_log_file=True,
+                        )
+                    except Exception:
+                        pass
+                    os._exit(1)
+            await asyncio.sleep(60.0)
+
     async def _post_init(self, app: Application) -> None:
+        write_heartbeat(self.config.heartbeat_path)
         # Chỉ đăng ký các lệnh gọn trên menu "/" của Telegram
         await app.bot.set_my_commands(
             [
@@ -1672,11 +1914,57 @@ class LeaveTelegramBot:
                 BotCommand("huy", "Hủy đơn nghỉ của tôi"),
             ]
         )
+        me = await app.bot.get_me()
+        logger.info(
+            "Đã kết nối Telegram thành công: @%s (id=%s), log_file=%s",
+            me.username,
+            me.id,
+            self.config.log_file_path,
+        )
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop(app))
+        await self.reporter.push_to_admins(
+            app.bot,
+            self._admin_chat_ids(),
+            (
+                f"🟢 <b>[BOT ĐĂNG KÝ NGHỈ PHÉP ĐÃ KHỞI ĐỘNG]</b>\n"
+                f"• Bot: <b>@{html.escape(me.username or 'createoffbot')}</b>\n"
+                f"• File log: <code>{html.escape(self.config.log_file_path)}</code>\n"
+                f"• Lệnh Admin: <code>/logfile</code> (tải file log), <code>/health</code> (kiểm tra kết nối), <code>/admin</code>"
+            ),
+        )
+
+    async def _post_shutdown(self, app: Application) -> None:
+        if self._watchdog_task and not self._watchdog_task.done():
+            self._watchdog_task.cancel()
 
     def build_app(self) -> Application:
-        app = Application.builder().token(self.config.bot_token).post_init(self._post_init).build()
+        req = HTTPXRequest(
+            connect_timeout=10.0,
+            read_timeout=25.0,
+            write_timeout=20.0,
+            pool_timeout=10.0,
+        )
+        poll_req = HTTPXRequest(
+            connect_timeout=10.0,
+            read_timeout=35.0,
+            write_timeout=20.0,
+            pool_timeout=10.0,
+        )
+        app = (
+            Application.builder()
+            .token(self.config.bot_token)
+            .request(req)
+            .get_updates_request(poll_req)
+            .post_init(self._post_init)
+            .post_shutdown(self._post_shutdown)
+            .build()
+        )
+        app.add_error_handler(self.on_error)
         app.add_handler(CommandHandler(["start", "menu", "help"], self.cmd_start))
         app.add_handler(CommandHandler("admin", self.cmd_admin))
+        app.add_handler(CommandHandler(["logfile", "log"], self.cmd_logfile))
+        app.add_handler(CommandHandler("health", self.cmd_health))
+        app.add_handler(CommandHandler("mirrorlog", self.cmd_mirror_log))
         app.add_handler(CommandHandler("myid", self.cmd_myid))
         app.add_handler(CommandHandler("claimadmin", self.cmd_claim_admin))
         app.add_handler(CommandHandler("allowdm", self.cmd_allow_dm))
@@ -1707,10 +1995,12 @@ class LeaveTelegramBot:
 
 def main() -> None:
     cfg = load_config()
+    setup_persistent_logging(cfg.log_file_path, cfg.timezone)
     if not cfg.bot_token or cfg.bot_token == "your_telegram_bot_token_here":
         raise SystemExit(
             "Thiếu TELEGRAM_BOT_TOKEN! Hãy copy .env.example thành .env và điền token từ @BotFather."
         )
+    write_heartbeat(cfg.heartbeat_path)
     service = LeaveService(
         db_path=cfg.db_path,
         max_slots_restricted=cfg.max_slots_restricted,
@@ -1720,11 +2010,16 @@ def main() -> None:
     bot = LeaveTelegramBot(cfg, service)
     app = bot.build_app()
     logger.info(
-        "Bot Đăng Ký Nghỉ Phép đang khởi chạy (group-only, max_slots=%d, min_advance=%dd)...",
+        "Bot Đăng Ký Nghỉ Phép đang khởi chạy (group-only, max_slots=%d, min_advance=%dd, log=%s)...",
         cfg.max_slots_restricted,
         cfg.min_advance_days,
+        cfg.log_file_path,
     )
-    app.run_polling(drop_pending_updates=True)
+    app.run_polling(
+        drop_pending_updates=False,
+        bootstrap_retries=-1,
+        timeout=20,
+    )
 
 
 if __name__ == "__main__":

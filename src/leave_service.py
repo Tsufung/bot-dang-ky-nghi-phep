@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import html
 import os
 import sqlite3
 from dataclasses import dataclass
@@ -385,6 +386,14 @@ class LeaveService:
             row = conn.execute("SELECT 1 FROM members WHERE role = 'OWNER' LIMIT 1").fetchone()
             return row is not None
 
+    def get_owner_ids(self, owner_ids: set[int]) -> set[int]:
+        ids = set(owner_ids)
+        with self._connect() as conn:
+            rows = conn.execute("SELECT user_id FROM members WHERE role = 'OWNER'").fetchall()
+            for r in rows:
+                ids.add(int(r["user_id"]))
+        return ids
+
     def claim_initial_owner(
         self, user_id: int, telegram_name: str, username: str, owner_ids: set[int]
     ) -> ActionResult:
@@ -400,7 +409,7 @@ class LeaveService:
             ok=True,
             message=(
                 f"👑 <b>ĐÃ KÍCH HOẠT QUYỀN CHỦ BOT (OWNER)!</b>\n"
-                f"• Tài khoản: <b>{member.display_name}</b> (ID: <code>{user_id}</code>)\n"
+                f"• Tài khoản: <b>{html.escape(member.display_name)}</b> (ID: <code>{user_id}</code>)\n"
                 f"• Bạn đã có toàn quyền chat riêng (DM), phân quyền Leader (<code>/setleader</code>), "
                 f"cấp quyền chat riêng (<code>/allowdm</code>) và xem log tương tác (<code>/tuongtac</code>)!"
             ),
@@ -436,7 +445,7 @@ class LeaveService:
         status_txt = "💬 ĐƯỢC PHÉP CHAT RIÊNG (DM)" if allow else "🚫 ĐÃ CHẶN CHAT RIÊNG (Chỉ dùng trong Group)"
         return ActionResult(
             ok=True,
-            message=f"✅ Đã cập nhật quyền chat riêng cho <b>{member.display_name}</b> (ID: <code>{user_id}</code>) → <b>{status_txt}</b>.",
+            message=f"✅ Đã cập nhật quyền chat riêng cho <b>{html.escape(member.display_name)}</b> (ID: <code>{user_id}</code>) → <b>{status_txt}</b>.",
         )
 
     def list_dm_allowed_members(self, owner_ids: set[int]) -> list[MemberProfile]:
@@ -466,7 +475,7 @@ class LeaveService:
         label = "👑 LEADER (Có quyền duyệt/từ chối đơn nghỉ)" if role_up == "LEADER" else "🛠️ MEMBER (Kỹ thuật viên)"
         return ActionResult(
             ok=True,
-            message=f"✅ Đã cập nhật phân quyền cho <b>{member.display_name}</b> (ID: <code>{user_id}</code>) → <b>{label}</b>.",
+            message=f"✅ Đã cập nhật phân quyền cho <b>{html.escape(member.display_name)}</b> (ID: <code>{user_id}</code>) → <b>{label}</b>.",
         )
 
     def set_member_official_name(self, user_id: int, official_name: str) -> ActionResult:
@@ -491,7 +500,7 @@ class LeaveService:
             )
         return ActionResult(
             ok=True,
-            message=f"✅ Đã khóa tên chính thức cho ID <code>{user_id}</code>: <b>{clean}</b>.",
+            message=f"✅ Đã khóa tên chính thức cho ID <code>{user_id}</code>: <b>{html.escape(clean)}</b>.",
         )
 
     def list_members(self) -> list[MemberProfile]:
@@ -575,7 +584,7 @@ class LeaveService:
             )
         return ActionResult(
             ok=True,
-            message=f"✅ Đã thêm ngày lễ <b>{format_date_with_weekday(d)}</b>: {clean_name} (giới hạn tối đa {self.max_slots_restricted} suất nghỉ).",
+            message=f"✅ Đã thêm ngày lễ <b>{format_date_with_weekday(d)}</b>: {html.escape(clean_name)} (giới hạn tối đa {self.max_slots_restricted} suất nghỉ).",
         )
 
     def remove_custom_holiday(self, d: date) -> ActionResult:
@@ -766,19 +775,19 @@ class LeaveService:
                         return ActionResult(
                             ok=False,
                             message=(
-                                f"ℹ️ Tài khoản <b>{verified_name}</b> (ID: <code>{user_id}</code>) "
+                                f"ℹ️ Tài khoản <b>{html.escape(verified_name)}</b> "
                                 f"đã có đơn nghỉ ngày <b>{format_date_with_weekday(d)}</b> rồi."
                             ),
                             status=st,
                         )
                     if st.is_full:
                         conn.execute("ROLLBACK")
-                        holders = ", ".join(f"{rec.full_name} (ID: {rec.user_id})" for rec in st.booked)
+                        holders = ", ".join(html.escape(rec.full_name) for rec in st.booked)
                         return ActionResult(
                             ok=False,
                             message=(
                                 f"🚫 <b>ĐÃ ĐỦ SUẤT NGHỈ ({st.used_slots}/{st.max_slots})!</b>\n"
-                                f"📅 Ngày bị vướng: <b>{format_date_with_weekday(d)}</b> — {st.restriction_label}\n"
+                                f"📅 Ngày bị vướng: <b>{format_date_with_weekday(d)}</b> — {html.escape(st.restriction_label)}\n"
                                 f"👥 Đang giữ suất: {holders}\n\n"
                                 f"Vui lòng chọn ngày khác hoặc trao đổi với Leader."
                             ),
@@ -813,7 +822,8 @@ class LeaveService:
                 conn.execute("COMMIT")
 
                 first_rec = inserted[0]
-                reason_line = f"\n📝 Lý do: <i>{clean_reason}</i>" if clean_reason else ""
+                safe_name = html.escape(verified_name)
+                reason_line = f"\n📝 Lý do: <i>{html.escape(clean_reason)}</i>" if clean_reason else ""
                 if num_days == 1:
                     slot_info = (
                         f"{first_status.used_slots}/{first_status.max_slots} suất"
@@ -824,8 +834,8 @@ class LeaveService:
                         f"⏳ <b>ĐÃ GỬI ĐƠN NGHỈ #{first_rec.id} — CHỜ LEADER DUYỆT</b>\n"
                         f"📅 Ngày: <b>{format_date_with_weekday(start_date)}</b>\n"
                         f"⏰ Hình thức: <b>{format_leave_type(clean_type)}</b>\n"
-                        f"🏷️ Loại ngày: {first_status.restriction_label}\n"
-                        f"👤 Kỹ thuật: <b>{verified_name}</b>{reason_line}\n"
+                        f"🏷️ Loại ngày: {html.escape(first_status.restriction_label)}\n"
+                        f"👤 Kỹ thuật: <b>{safe_name}</b>{reason_line}\n"
                         f"📊 Trạng thái slot: <b>{slot_info}</b>"
                     )
                 else:
@@ -835,7 +845,7 @@ class LeaveService:
                         f"⏳ <b>ĐÃ GỬI ĐƠN NGHỈ NHIỀU NGÀY ({num_days} ngày) — CHỜ LEADER DUYỆT</b>\n"
                         f"📆 Các ngày nghỉ: <b>{dates_list_str}</b>\n"
                         f"⏰ Hình thức: <b>Nghỉ {num_days} ngày</b> ({ids_str})\n"
-                        f"👤 Kỹ thuật: <b>{verified_name}</b>{reason_line}"
+                        f"👤 Kỹ thuật: <b>{safe_name}</b>{reason_line}"
                     )
                 return ActionResult(
                     ok=True,
@@ -925,7 +935,7 @@ class LeaveService:
                     return ActionResult(
                         ok=False,
                         message=(
-                            f"ℹ️ Tài khoản <b>{verified_name}</b> (ID: <code>{user_id}</code>) "
+                            f"ℹ️ Tài khoản <b>{html.escape(verified_name)}</b> "
                             f"đã có đơn <b>{format_leave_type(ex_rec.leave_type, ex_rec.early_time)}</b> "
                             f"vào ngày <b>{format_date_with_weekday(d)}</b> rồi."
                         ),
@@ -953,12 +963,12 @@ class LeaveService:
                 rec = self._row_to_record(rec_row)
                 conn.execute("COMMIT")
 
-                reason_line = f"\n📝 Lý do: <i>{clean_reason}</i>" if clean_reason else ""
+                reason_line = f"\n📝 Lý do: <i>{html.escape(clean_reason)}</i>" if clean_reason else ""
                 msg = (
                     f"⏳ <b>ĐÃ GỬI ĐƠN XIN VỀ SỚM #{rec.id} — CHỜ LEADER DUYỆT</b>\n"
                     f"📅 Ngày: <b>{format_date_with_weekday(d)}</b>\n"
-                    f"🏃 Giờ xin về sớm: <b>{clean_time}</b>\n"
-                    f"👤 Kỹ thuật: <b>{verified_name}</b>{reason_line}"
+                    f"🏃 Giờ xin về sớm: <b>{html.escape(clean_time)}</b>\n"
+                    f"👤 Kỹ thuật: <b>{html.escape(verified_name)}</b>{reason_line}"
                 )
                 return ActionResult(
                     ok=True,
@@ -991,7 +1001,7 @@ class LeaveService:
                     st_vi = "✅ ĐÃ DUYỆT" if rec.status == "APPROVED" else "❌ ĐÃ TỪ CHỐI"
                     return ActionResult(
                         ok=False,
-                        message=f"ℹ️ Đơn #{record_id} đã được xử lý trước đó ({st_vi} bởi {rec.reviewed_by_name}).",
+                        message=f"ℹ️ Đơn #{record_id} đã được xử lý trước đó ({st_vi} bởi {html.escape(rec.reviewed_by_name)}).",
                         record=rec,
                     )
 
@@ -1047,16 +1057,16 @@ class LeaveService:
                     msg = (
                         f"✅ <b>{doc_title} #{record_id} ĐÃ ĐƯỢC DUYỆT!</b>\n"
                         f"📅 Thời gian: {date_summary}\n"
-                        f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b>\n"
-                        f"👑 Người duyệt: <b>{reviewer_name}</b>"
+                        f"👤 Kỹ thuật: <b>{html.escape(updated_rec.full_name)}</b>\n"
+                        f"👑 Người duyệt: <b>{html.escape(reviewer_name)}</b>"
                     )
                 else:
                     freed_line = "" if is_early else "\n🔓 Suất nghỉ đã được mở lại cho team."
                     msg = (
                         f"❌ <b>{doc_title} #{record_id} ĐÃ BỊ TỪ CHỐI</b>\n"
                         f"📅 Thời gian: {date_summary}\n"
-                        f"👤 Kỹ thuật: <b>{updated_rec.full_name}</b>\n"
-                        f"👑 Người xử lý: <b>{reviewer_name}</b>{freed_line}"
+                        f"👤 Kỹ thuật: <b>{html.escape(updated_rec.full_name)}</b>\n"
+                        f"👑 Người xử lý: <b>{html.escape(reviewer_name)}</b>{freed_line}"
                     )
                 return ActionResult(
                     ok=True,
@@ -1108,7 +1118,7 @@ class LeaveService:
             conn.execute("DELETE FROM leave_requests WHERE id = ?", (record_id,))
         return ActionResult(
             ok=True,
-            message=f"🗑️ Đã hủy đơn <b>#{rec.id}</b> của <b>{rec.full_name}</b> (ID: <code>{rec.user_id}</code>) vào ngày <b>{format_date_with_weekday(rec.leave_date)}</b>.",
+            message=f"🗑️ Đã hủy đơn <b>#{rec.id}</b> của <b>{html.escape(rec.full_name)}</b> vào ngày <b>{format_date_with_weekday(rec.leave_date)}</b>.",
         )
 
     # ==================== LOOKUP & REPORTS ====================

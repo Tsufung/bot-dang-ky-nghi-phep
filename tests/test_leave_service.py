@@ -264,6 +264,50 @@ class TestLeaveService(unittest.TestCase):
         self.assertEqual(parse_user_date("2026-12-25"), date(2026, 12, 25))
         self.assertIsNone(parse_user_date("32/13/2026"))
 
+    def test_html_special_chars_escaped_and_owner_ids_lookup(self) -> None:
+        tue = date(2026, 12, 15)
+        res = self.svc.register_leave(
+            tue,
+            888,
+            "Tú <SUP> & Team",
+            reason="Đổi ca 16h -> 17h30 <khẩn>",
+            today_override=self.ref_today,
+        )
+        self.assertTrue(res.ok)
+        self.assertIn("&lt;SUP&gt; &amp; Team", res.message)
+        self.assertIn("16h -&gt; 17h30 &lt;khẩn&gt;", res.message)
+
+        self.svc.claim_initial_owner(1693278412, "Phùng Tú", "phungnhattu", set())
+        self.assertEqual(self.svc.get_owner_ids({999}), {999, 1693278412})
+
+    def test_persistent_file_logger_and_heartbeat(self) -> None:
+        from src.admin_logger import AdminLogReporter, read_log_tail, setup_persistent_logging, write_heartbeat
+
+        log_path = os.path.join(self._tmp.name, "logs", "leave_bot.log")
+        hb_path = os.path.join(self._tmp.name, "heartbeat.ts")
+        lg = setup_persistent_logging(log_path, "Asia/Ho_Chi_Minh")
+        reporter = AdminLogReporter(log_path, hb_path)
+        reporter.record_bot_reply(-1001, "supergroup", 101, "Minh", "/xinoff", "Đã gửi đơn nghỉ #1")
+        lg.error("Simulated test error")
+        for h in lg.parent.handlers if lg.parent else lg.handlers:
+            h.flush()
+
+        self.assertTrue(os.path.exists(log_path))
+        tail = read_log_tail(log_path, max_lines=10)
+        self.assertIn("[BOT_REPLY]", tail)
+        self.assertIn("Simulated test error", tail)
+
+        write_heartbeat(hb_path)
+        self.assertTrue(os.path.exists(hb_path))
+
+        # Close file handlers on Windows before TemporaryDirectory cleanup
+        import logging
+        root = logging.getLogger()
+        for h in list(root.handlers):
+            if getattr(h, "baseFilename", None) == os.path.abspath(log_path):
+                h.close()
+                root.removeHandler(h)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -26,9 +26,17 @@ class BotConfig:
     min_advance_days: int
     db_path: str
     timezone: str
+    log_file_path: str = ""
+    heartbeat_path: str = ""
+    admin_log_bot_token: str = ""
+    admin_log_chat_ids: set[int] = frozenset()  # type: ignore[assignment]
 
 
 def load_config() -> BotConfig:
+    db_path = os.getenv("DB_PATH", "data/leave_bot.db").strip()
+    data_dir = os.path.dirname(db_path) or "data"
+    default_log = os.path.join(data_dir, "logs", "leave_bot.log")
+    default_hb = os.path.join(data_dir, "heartbeat.ts")
     return BotConfig(
         bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
         owner_ids=_parse_int_set(os.getenv("OWNER_IDS", "")),
@@ -36,6 +44,10 @@ def load_config() -> BotConfig:
         allowed_group_ids=_parse_int_set(os.getenv("ALLOWED_GROUP_IDS", "")),
         max_slots_restricted=max(1, int(os.getenv("MAX_SLOTS_RESTRICTED", "2"))),
         min_advance_days=max(0, int(os.getenv("MIN_ADVANCE_DAYS", "3"))),
-        db_path=os.getenv("DB_PATH", "data/leave_bot.db").strip(),
+        db_path=db_path,
         timezone=os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh").strip(),
+        log_file_path=os.getenv("LOG_FILE_PATH", "").strip() or default_log,
+        heartbeat_path=os.getenv("HEARTBEAT_PATH", "").strip() or default_hb,
+        admin_log_bot_token=os.getenv("ADMIN_LOG_BOT_TOKEN", "").strip(),
+        admin_log_chat_ids=_parse_int_set(os.getenv("ADMIN_LOG_CHAT_IDS", "")),
     )
