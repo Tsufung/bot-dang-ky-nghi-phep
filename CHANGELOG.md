@@ -1,5 +1,11 @@
 # CHANGELOG — BotDangKyNghiPhep
 
+## [1.8.0] - 2026-12-24
+### Added
+- **Cảnh báo tần suất nghỉ phép & xin về sớm trong tháng (`>= 3 lần`):**
+  - Tự động thống kê tổng số lần nghỉ phép (`FULL`/`HALF_AM`/`HALF_PM`) và xin về sớm (`EARLY_LEAVE`) có trạng thái `PENDING`/`APPROVED` của thành viên trong cùng tháng.
+  - Khi đạt hoặc vượt ngưỡng (mặc định `MONTHLY_WARNING_THRESHOLD=3`), tự động đính kèm cảnh báo vào thông báo gửi đơn mới và thông báo duyệt đơn để Leader dễ theo dõi (vẫn cho phép gửi đơn, không chặn cứng).
+
 ## [1.7.0] - 2026-12-22
 ### Added
 - **File log xoay vòng lưu bền vững (`src/admin_logger.py`):** Ghi toàn bộ thao tác người dùng, phản hồi của bot (`[BOT_REPLY]`), trạng thái kết nối và lỗi hệ thống ra `/app/data/logs/leave_bot.log` (`RotatingFileHandler`, tối đa `2 MB × 5` bản lưu).

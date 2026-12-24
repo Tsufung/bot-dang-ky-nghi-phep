@@ -112,6 +112,18 @@ class DaySlotStatus:
 
 
 @dataclass(frozen=True)
+class MonthlyUsage:
+    year: int
+    month: int
+    off_count: int
+    early_count: int
+
+    @property
+    def total(self) -> int:
+        return self.off_count + self.early_count
+
+
+@dataclass(frozen=True)
 class ActionResult:
     ok: bool
     message: str
@@ -131,10 +143,12 @@ class LeaveService:
         max_slots_restricted: int = 2,
         min_advance_days: int = 3,
         timezone_name: str = "Asia/Ho_Chi_Minh",
+        monthly_warning_threshold: int = 3,
     ) -> None:
         self.db_path = db_path
         self.max_slots_restricted = max_slots_restricted
         self.min_advance_days = max(0, min_advance_days)
+        self.monthly_warning_threshold = max(1, monthly_warning_threshold)
         self.tz: tzinfo
         try:
             self.tz = ZoneInfo(timezone_name)
@@ -672,6 +686,42 @@ class LeaveService:
         with self._connect() as conn:
             return self._fetch_day_status(conn, d)
 
+    def _fetch_monthly_usage(
+        self, conn: sqlite3.Connection, user_id: int, year: int, month: int
+    ) -> MonthlyUsage:
+        prefix = f"{year:04d}-{month:02d}-%"
+        row = conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN leave_type != 'EARLY_LEAVE' THEN 1 ELSE 0 END) AS off_cnt,
+                SUM(CASE WHEN leave_type = 'EARLY_LEAVE' THEN 1 ELSE 0 END) AS early_cnt
+            FROM leave_requests
+            WHERE user_id = ? AND leave_date LIKE ? AND status IN ('PENDING', 'APPROVED')
+            """,
+            (user_id, prefix),
+        ).fetchone()
+        return MonthlyUsage(
+            year=year,
+            month=month,
+            off_count=int(row["off_cnt"] or 0) if row else 0,
+            early_count=int(row["early_cnt"] or 0) if row else 0,
+        )
+
+    def get_monthly_usage(self, user_id: int, ref_date: date | None = None) -> MonthlyUsage:
+        d = ref_date or self.today()
+        with self._connect() as conn:
+            return self._fetch_monthly_usage(conn, user_id, d.year, d.month)
+
+    def format_monthly_warning(self, usage: MonthlyUsage) -> str:
+        if usage.total < self.monthly_warning_threshold:
+            return ""
+        return (
+            f"\n\n⚠️ <b>CẢNH BÁO TẦN SUẤT THÁNG {usage.month:02d}/{usage.year}!</b>\n"
+            f"• Thành viên đã đăng ký <b>{usage.total} lần</b> trong tháng "
+            f"(Nghỉ phép: <b>{usage.off_count}</b> • Về sớm: <b>{usage.early_count}</b>) "
+            f"— đạt/vượt ngưỡng cảnh báo <b>{self.monthly_warning_threshold} lần/tháng</b>."
+        )
+
     # ==================== REGISTRATION & LEADER APPROVAL ====================
     def register_leave(
         self,
@@ -819,6 +869,11 @@ class LeaveService:
                     inserted.append(self._row_to_record(rec_row))
 
                 first_status = self._fetch_day_status(conn, start_date)
+                touched_months = sorted({(d.year, d.month) for d in target_dates})
+                warnings = "".join(
+                    self.format_monthly_warning(self._fetch_monthly_usage(conn, user_id, y, m))
+                    for y, m in touched_months
+                )
                 conn.execute("COMMIT")
 
                 first_rec = inserted[0]
@@ -847,6 +902,7 @@ class LeaveService:
                         f"⏰ Hình thức: <b>Nghỉ {num_days} ngày</b> ({ids_str})\n"
                         f"👤 Kỹ thuật: <b>{safe_name}</b>{reason_line}"
                     )
+                msg += warnings
                 return ActionResult(
                     ok=True,
                     message=msg,
@@ -961,6 +1017,9 @@ class LeaveService:
                     (rid,),
                 ).fetchone()
                 rec = self._row_to_record(rec_row)
+                monthly_warning = self.format_monthly_warning(
+                    self._fetch_monthly_usage(conn, user_id, d.year, d.month)
+                )
                 conn.execute("COMMIT")
 
                 reason_line = f"\n📝 Lý do: <i>{html.escape(clean_reason)}</i>" if clean_reason else ""
@@ -969,6 +1028,7 @@ class LeaveService:
                     f"📅 Ngày: <b>{format_date_with_weekday(d)}</b>\n"
                     f"🏃 Giờ xin về sớm: <b>{html.escape(clean_time)}</b>\n"
                     f"👤 Kỹ thuật: <b>{html.escape(verified_name)}</b>{reason_line}"
+                    f"{monthly_warning}"
                 )
                 return ActionResult(
                     ok=True,
@@ -1038,6 +1098,13 @@ class LeaveService:
 
                 updated_rec = updated_recs[0]
                 day_st = self._fetch_day_status(conn, updated_rec.leave_date)
+                monthly_warning = ""
+                if approve:
+                    touched_months = sorted({(r.leave_date.year, r.leave_date.month) for r in updated_recs})
+                    monthly_warning = "".join(
+                        self.format_monthly_warning(self._fetch_monthly_usage(conn, updated_rec.user_id, y, m))
+                        for y, m in touched_months
+                    )
                 conn.execute("COMMIT")
 
                 if len(updated_recs) > 1:
@@ -1059,6 +1126,7 @@ class LeaveService:
                         f"📅 Thời gian: {date_summary}\n"
                         f"👤 Kỹ thuật: <b>{html.escape(updated_rec.full_name)}</b>\n"
                         f"👑 Người duyệt: <b>{html.escape(reviewer_name)}</b>"
+                        f"{monthly_warning}"
                     )
                 else:
                     freed_line = "" if is_early else "\n🔓 Suất nghỉ đã được mở lại cho team."

@@ -2057,6 +2057,7 @@ def main() -> None:
         max_slots_restricted=cfg.max_slots_restricted,
         min_advance_days=cfg.min_advance_days,
         timezone_name=cfg.timezone,
+        monthly_warning_threshold=cfg.monthly_warning_threshold,
     )
     bot = LeaveTelegramBot(cfg, service)
     app = bot.build_app()

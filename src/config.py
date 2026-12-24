@@ -26,6 +26,7 @@ class BotConfig:
     min_advance_days: int
     db_path: str
     timezone: str
+    monthly_warning_threshold: int = 3
     log_file_path: str = ""
     heartbeat_path: str = ""
     admin_log_bot_token: str = ""
@@ -46,6 +47,7 @@ def load_config() -> BotConfig:
         min_advance_days=max(0, int(os.getenv("MIN_ADVANCE_DAYS", "3"))),
         db_path=db_path,
         timezone=os.getenv("TIMEZONE", "Asia/Ho_Chi_Minh").strip(),
+        monthly_warning_threshold=max(1, int(os.getenv("MONTHLY_WARNING_THRESHOLD", "3"))),
         log_file_path=os.getenv("LOG_FILE_PATH", "").strip() or default_log,
         heartbeat_path=os.getenv("HEARTBEAT_PATH", "").strip() or default_hb,
         admin_log_bot_token=os.getenv("ADMIN_LOG_BOT_TOKEN", "").strip(),

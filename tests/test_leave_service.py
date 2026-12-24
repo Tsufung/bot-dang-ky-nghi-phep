@@ -308,6 +308,34 @@ class TestLeaveService(unittest.TestCase):
                 h.close()
                 root.removeHandler(h)
 
+    def test_monthly_warning_at_three_off_or_early_leave(self) -> None:
+        ref = date(2026, 12, 1)
+        # 1st off in Dec -> no warning
+        r1 = self.svc.register_leave(date(2026, 12, 8), 901, "An", today_override=ref)
+        self.assertTrue(r1.ok)
+        self.assertNotIn("CẢNH BÁO TẦN SUẤT", r1.message)
+
+        # 2nd request (early leave) in Dec -> no warning
+        r2 = self.svc.register_early_leave(date(2026, 12, 9), "16:30", 901, "An", today_override=ref)
+        self.assertTrue(r2.ok)
+        self.assertNotIn("CẢNH BÁO TẦN SUẤT", r2.message)
+
+        # 3rd request (off) in Dec -> MUST trigger warning (2 off + 1 early = 3)
+        r3 = self.svc.register_leave(date(2026, 12, 15), 901, "An", today_override=ref)
+        self.assertTrue(r3.ok)
+        self.assertIn("CẢNH BÁO TẦN SUẤT THÁNG 12/2026", r3.message)
+        self.assertIn("3 lần", r3.message)
+
+        # Approving 3rd request also shows warning to Leader
+        app3 = self.svc.review_leave(r3.record_id, approve=True, reviewer_id=999, reviewer_name="Leader")
+        self.assertTrue(app3.ok)
+        self.assertIn("CẢNH BÁO TẦN SUẤT THÁNG 12/2026", app3.message)
+
+        # Request in a different month (Jan 2027) -> no warning
+        r_jan = self.svc.register_leave(date(2027, 1, 5), 901, "An", today_override=ref)
+        self.assertTrue(r_jan.ok)
+        self.assertNotIn("CẢNH BÁO TẦN SUẤT", r_jan.message)
+
 
 if __name__ == "__main__":
     unittest.main()
